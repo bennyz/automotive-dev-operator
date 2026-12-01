@@ -74,38 +74,63 @@ install_oras() {
       return 1
       ;;
   esac
+
+  ORAS_INSTALL_DIR="${HOME:-/tmp}/bin"
+  if [ "$ORAS_INSTALL_DIR" = "//bin" ] || [ "$ORAS_INSTALL_DIR" = "/bin" ]; then
+    ORAS_INSTALL_DIR="/tmp/bin"
+  fi
+
+  local cached_oras=""
+  if [ -n "${SHARED_CACHE_PATH:-}" ] && [ "${SECURE_BUILD:-false}" != "true" ] && [ -d "$SHARED_CACHE_PATH" ]; then
+    local tools_dir="${SHARED_CACHE_PATH}/tools"
+    cached_oras="${tools_dir}/oras-${ORAS_VERSION}-${ORAS_ARCH}"
+    if [ -x "$cached_oras" ] && "$cached_oras" version >/dev/null 2>&1; then
+      mkdir -p "$ORAS_INSTALL_DIR"
+      cp -p "$cached_oras" "$ORAS_INSTALL_DIR/oras"
+      chmod 0755 "$ORAS_INSTALL_DIR/oras"
+      if ! echo "$PATH" | grep -q "$ORAS_INSTALL_DIR"; then
+        export PATH="$ORAS_INSTALL_DIR:$PATH"
+      fi
+      ORAS_BIN="$ORAS_INSTALL_DIR/oras"
+      echo "ORAS ${ORAS_VERSION} loaded from node cache: $cached_oras"
+      return 0
+    fi
+  fi
+
   ORAS_TARBALL="oras_${ORAS_VERSION}_linux_${ORAS_ARCH}.tar.gz"
   ORAS_BASE_URL="https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}"
   ORAS_CHECKSUMS="oras_${ORAS_VERSION}_checksums.txt"
 
+  local oras_dl_dir
+  oras_dl_dir=$(mktemp -d /tmp/oras-dl.XXXXXX)
   _cleanup_oras_files() {
-    rm -f "$ORAS_TARBALL" "$ORAS_CHECKSUMS" oras
+    rm -rf "$oras_dl_dir"
   }
 
   trap _cleanup_oras_files EXIT
 
   echo "Downloading ORAS ${ORAS_VERSION} with integrity verification..."
 
-  curl -LO "${ORAS_BASE_URL}/${ORAS_TARBALL}" || {
+  curl -fsSL -o "${oras_dl_dir}/${ORAS_TARBALL}" "${ORAS_BASE_URL}/${ORAS_TARBALL}" || {
     echo "ERROR: Failed to download ORAS tarball" >&2
     return 1
   }
 
-  curl -LO "${ORAS_BASE_URL}/${ORAS_CHECKSUMS}" || {
+  curl -fsSL -o "${oras_dl_dir}/${ORAS_CHECKSUMS}" "${ORAS_BASE_URL}/${ORAS_CHECKSUMS}" || {
     echo "ERROR: Failed to download ORAS checksums" >&2
     return 1
   }
 
-  expected_checksum=$(grep "${ORAS_TARBALL}" "${ORAS_CHECKSUMS}" | cut -d' ' -f1)
+  expected_checksum=$(grep "${ORAS_TARBALL}" "${oras_dl_dir}/${ORAS_CHECKSUMS}" | cut -d' ' -f1)
   if [ -z "$expected_checksum" ]; then
     echo "ERROR: Could not find checksum for ${ORAS_TARBALL} in checksums file" >&2
     return 1
   fi
 
   if command -v sha256sum >/dev/null; then
-    actual_checksum=$(sha256sum "${ORAS_TARBALL}" | cut -d' ' -f1)
+    actual_checksum=$(sha256sum "${oras_dl_dir}/${ORAS_TARBALL}" | cut -d' ' -f1)
   elif command -v shasum >/dev/null; then
-    actual_checksum=$(shasum -a 256 "${ORAS_TARBALL}" | cut -d' ' -f1)
+    actual_checksum=$(shasum -a 256 "${oras_dl_dir}/${ORAS_TARBALL}" | cut -d' ' -f1)
   else
     echo "ERROR: Neither sha256sum nor shasum available for checksum verification" >&2
     return 1
@@ -120,20 +145,27 @@ install_oras() {
 
   echo "Checksum verification passed: $expected_checksum"
 
-  tar -zxf "$ORAS_TARBALL" oras || {
+  tar -zxf "${oras_dl_dir}/${ORAS_TARBALL}" -C "$oras_dl_dir" oras || {
     echo "ERROR: Failed to extract ORAS from tarball" >&2
     return 1
   }
 
-  ORAS_INSTALL_DIR="${HOME:-/tmp}/bin"
-  if [ "$ORAS_INSTALL_DIR" = "//bin" ] || [ "$ORAS_INSTALL_DIR" = "/bin" ]; then
-    ORAS_INSTALL_DIR="/tmp/bin"
-  fi
   mkdir -p "$ORAS_INSTALL_DIR"
-  mv oras "$ORAS_INSTALL_DIR/" || {
+  mv "${oras_dl_dir}/oras" "$ORAS_INSTALL_DIR/" || {
     echo "ERROR: Failed to install ORAS binary" >&2
     return 1
   }
+
+  if [ -n "$cached_oras" ]; then
+    local tools_dir="${SHARED_CACHE_PATH}/tools"
+    if mkdir -p "$tools_dir" 2>/dev/null && [ -w "$tools_dir" ]; then
+      local tmp_cached="${cached_oras}.tmp.$$"
+      if cp "$ORAS_INSTALL_DIR/oras" "$tmp_cached" 2>/dev/null; then
+        chmod 0755 "$tmp_cached" 2>/dev/null || true
+        mv -f "$tmp_cached" "$cached_oras" 2>/dev/null || rm -f "$tmp_cached"
+      fi
+    fi
+  fi
 
   if ! echo "$PATH" | grep -q "$ORAS_INSTALL_DIR"; then
     export PATH="$ORAS_INSTALL_DIR:$PATH"
@@ -193,9 +225,10 @@ EOF
 setup_var_tmp() {
   if ! mountpoint -q /var/tmp; then
     if [ "$USE_MEMORY_VOLUMES" = "true" ]; then
-      if [ -n "$VAR_TMP_SIZE" ]; then
-        echo "Creating tmpfs filesystem for /var/tmp (${VAR_TMP_SIZE} memory)"
-        mount -t tmpfs -o size="$VAR_TMP_SIZE" tmpfs /var/tmp
+      if [ -n "${VAR_TMP_SIZE:-}" ]; then
+        local tmpfs_size="${VAR_TMP_SIZE%i}"
+        echo "Creating tmpfs filesystem for /var/tmp (${tmpfs_size} memory)"
+        mount -t tmpfs -o size="$tmpfs_size" tmpfs /var/tmp
       else
         echo "Creating tmpfs filesystem for /var/tmp (default size)"
         mount -t tmpfs tmpfs /var/tmp
@@ -264,10 +297,91 @@ setup_osbuild() {
   fi
 
   local destPath="$OSBUILD_RUN/osbuild"
-  cp -p "$OSBUILD_PATH" "$destPath"
-  chcon "system_u:object_r:install_exec_t:s0" "$destPath" || true
+  if head -n1 "$OSBUILD_PATH" 2>/dev/null | grep -q python; then
+    local origPath="$OSBUILD_RUN/osbuild.orig"
+    cp -p "$OSBUILD_PATH" "$origPath"
+    cat > "$destPath" <<'PYEOF'
+#!/usr/bin/python3
+import os
+import runpy
+import sys
+
+argv = sys.argv[1:]
+if "--inspect" not in argv and "--version" not in argv and "-h" not in argv and "--help" not in argv:
+    if os.environ.get("OSBUILD_STRIP_CHECKPOINTS") == "true":
+        filtered = []
+        skip_next = False
+        for arg in argv:
+            if skip_next:
+                skip_next = False
+                continue
+            if arg == "--checkpoint":
+                skip_next = True
+                continue
+            if arg.startswith("--checkpoint="):
+                continue
+            filtered.append(arg)
+        argv = filtered
+    else:
+        extra = [c for c in os.environ.get("OSBUILD_EXTRA_CHECKPOINTS", "").split(",") if c]
+        if extra and "--store" in argv:
+            store_idx = argv.index("--store")
+            store_path = argv[store_idx + 1] if store_idx + 1 < len(argv) else ""
+            target_store = os.environ.get("OSBUILD_CHECKPOINT_STORE", "")
+            if not target_store or store_path == target_store:
+                existing = set()
+                for i, arg in enumerate(argv):
+                    if arg == "--checkpoint" and i + 1 < len(argv):
+                        existing.add(argv[i + 1])
+                    elif arg.startswith("--checkpoint="):
+                        existing.add(arg.split("=", 1)[1])
+                insert_args = []
+                for cp in extra:
+                    if cp not in existing:
+                        insert_args.extend(["--checkpoint", cp])
+                if insert_args:
+                    argv = insert_args + argv
+    sys.argv = [sys.argv[0]] + argv
+
+runpy.run_path("/run/osbuild/osbuild.orig", run_name="__main__")
+PYEOF
+    chmod 0755 "$destPath"
+    chcon "system_u:object_r:install_exec_t:s0" "$origPath" || true
+    chcon "system_u:object_r:install_exec_t:s0" "$destPath" || true
+  else
+    cp -p "$OSBUILD_PATH" "$destPath"
+    chcon "system_u:object_r:install_exec_t:s0" "$destPath" || true
+  fi
 
   mount --bind "$destPath" "$OSBUILD_PATH"
+
+  # Accelerate qcow2 conversions with multi-coroutine out-of-order writes on non-reproducible builds.
+  if [ "${REPRODUCIBLE:-false}" != "true" ] && [ "${SECURE_BUILD:-false}" != "true" ] && [ -x /usr/bin/qemu-img ]; then
+    mkdir -p "$OSBUILD_RUN/bin"
+    cat > "$OSBUILD_RUN/bin/qemu-img" <<'QEMUEOF'
+#!/bin/bash
+if [ "${1:-}" = "convert" ]; then
+  has_qcow2=false
+  has_m=false
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "-O" ] && [ "$arg" = "qcow2" ]; then
+      has_qcow2=true
+    elif [ "$arg" = "-m" ] || [ "$arg" = "-W" ]; then
+      has_m=true
+    fi
+    prev="$arg"
+  done
+  if [ "$has_qcow2" = "true" ] && [ "$has_m" = "false" ]; then
+    shift
+    exec /usr/bin/qemu-img convert -m 8 -W "$@"
+  fi
+fi
+exec /usr/bin/qemu-img "$@"
+QEMUEOF
+    chmod 0755 "$OSBUILD_RUN/bin/qemu-img"
+    export PATH="$OSBUILD_RUN/bin:$PATH"
+  fi
 }
 
 # Load custom definitions (KEY=VALUE) from a file into CUSTOM_DEFS_ARGS array.
@@ -445,6 +559,13 @@ find_artifact() {
 detect_registry_protocol() {
   local registry_host="$1"
   local oras_flags="--insecure"
+
+  # OpenShift's internal registry always serves HTTPS with the cluster CA / self-signed cert.
+  if [ "$registry_host" = "$INTERNAL_REGISTRY" ]; then
+    echo "Insecure registry: internal OpenShift registry detected, using --insecure for oras" >&2
+    echo "$oras_flags"
+    return 0
+  fi
 
   local https_code
   https_code=$(curl -sk --connect-timeout 3 --max-time 5 -o /dev/null -w "%{http_code}" "https://${registry_host}/v2/" 2>/dev/null || true)

@@ -405,17 +405,22 @@ echo -n "${DISK_DIGEST}" > /workspace/shared/.chains/disk/digest
 # image.json is the fully-resolved osbuild manifest produced by AIB — it contains
 # the complete build recipe (RPMs, stages, filesystem layout).
 OSBUILD_MANIFEST="/workspace/shared/image.json"
+push_registry_host="${repo_url%%/*}"
 if [ -f "$OSBUILD_MANIFEST" ] && [ -n "$DISK_DIGEST" ]; then
-  echo "Attaching osbuild manifest to ${repo_url}@${DISK_DIGEST}"
-  if ! "$ORAS_BIN" attach --disable-path-validation "${ORAS_EXTRA_ARGS[@]}" \
-    --artifact-type "$OCI_REFERRER_TYPE_OSBUILD_MANIFEST" \
-    "${repo_url}@${DISK_DIGEST}" \
-    "${OSBUILD_MANIFEST}:${OCI_REFERRER_TYPE_OSBUILD_MANIFEST}" 2>&1; then
-    if [ "$SECURE_BUILD" = "true" ]; then
-      echo "ERROR: Failed to attach osbuild manifest (fatal in secure build mode)"
-      exit 1
+  if [ "$push_registry_host" = "$INTERNAL_REGISTRY" ] && [ "$SECURE_BUILD" != "true" ] && [ "$REPRODUCIBLE" != "true" ]; then
+    echo "Skipping osbuild manifest referrer attach on OpenShift internal registry (referrers API unsupported)"
+  else
+    echo "Attaching osbuild manifest to ${repo_url}@${DISK_DIGEST}"
+    if ! "$ORAS_BIN" attach --disable-path-validation "${ORAS_EXTRA_ARGS[@]}" \
+      --artifact-type "$OCI_REFERRER_TYPE_OSBUILD_MANIFEST" \
+      "${repo_url}@${DISK_DIGEST}" \
+      "${OSBUILD_MANIFEST}:${OCI_REFERRER_TYPE_OSBUILD_MANIFEST}" 2>&1; then
+      if [ "$SECURE_BUILD" = "true" ]; then
+        echo "ERROR: Failed to attach osbuild manifest (fatal in secure build mode)"
+        exit 1
+      fi
+      echo "WARNING: Failed to attach osbuild manifest — registry may not support OCI referrers (non-fatal)"
     fi
-    echo "WARNING: Failed to attach osbuild manifest — registry may not support OCI referrers (non-fatal)"
   fi
 else
   echo "No osbuild manifest found or no digest available, skipping manifest attach"

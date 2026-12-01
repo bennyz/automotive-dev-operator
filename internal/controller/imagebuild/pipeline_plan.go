@@ -114,8 +114,8 @@ func buildConfigFromOperatorConfig(operatorConfig *automotivev1alpha1.OperatorCo
 		UsePVCScratchVolumes:        operatorConfig.Spec.OSBuilds.GetUsePVCScratchVolumes(),
 	}
 	controllerutils.ApplyTrustedCABundleFromOSBuilds(buildConfig, operatorConfig.Spec.OSBuilds)
-
 	controllerutils.ApplyOCIVolumesConfig(buildConfig, &operatorConfig.Spec)
+	controllerutils.ApplySharedCacheConfig(buildConfig, operatorConfig.Spec.OSBuilds)
 	return buildConfig
 }
 
@@ -124,6 +124,12 @@ func baseParams(imageBuild *automotivev1alpha1.ImageBuild, operatorConfig *autom
 	repoImage := ""
 	if refs := imageBuild.Spec.GetOCIRepoImages(); len(refs) > 0 {
 		repoImage = refs[0]
+	}
+	builderCachePolicy := imageBuild.Spec.GetBuilderCachePolicy()
+	if (imageBuild.Spec.AIB == nil || imageBuild.Spec.AIB.BuilderCachePolicy == "") &&
+		operatorConfig != nil && operatorConfig.Spec.OSBuilds != nil &&
+		operatorConfig.Spec.OSBuilds.DefaultBuilderCachePolicy != "" {
+		builderCachePolicy = operatorConfig.Spec.OSBuilds.GetDefaultBuilderCachePolicy()
 	}
 	params := []tektonv1.Param{
 		stringParam("oci-repo-image", repoImage),
@@ -148,7 +154,7 @@ func baseParams(imageBuild *automotivev1alpha1.ImageBuild, operatorConfig *autom
 		boolParam("s3-insecure-skip-tls-verify", imageBuild.Spec.GetS3InsecureSkipTLSVerify()),
 		stringParam("builder-image", imageBuild.Spec.GetBuilderImage()),
 		boolParam("rebuild-builder", imageBuild.Spec.GetRebuildBuilder()),
-		stringParam("builder-cache-policy", imageBuild.Spec.GetBuilderCachePolicy()),
+		stringParam("builder-cache-policy", builderCachePolicy),
 		// Pipelines from task bundles built before push-secret-ref read secret-ref
 		// for the disk push, and --task-bundle-ref can pin such a bundle.
 		stringParam("secret-ref", imageBuild.Spec.SecretRef),

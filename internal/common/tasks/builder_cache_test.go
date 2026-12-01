@@ -11,14 +11,15 @@ import (
 type builderCacheCase struct {
 	name, scenario, policy string
 	force, fails, skipAIB  bool
+	reusesLocal            bool
 	pulls, pushes          int
 }
 
 func TestBuilderCache(t *testing.T) {
 	for _, entrypoint := range []string{"build", "prepare"} {
 		for _, tc := range []builderCacheCase{
-			{name: "unchanged", scenario: "unchanged", pulls: 2},
-			{name: "explicit validation", scenario: "unchanged", policy: "validate", pulls: 2},
+			{name: "unchanged", scenario: "unchanged", reusesLocal: true, pulls: 1},
+			{name: "explicit validation", scenario: "unchanged", policy: "validate", reusesLocal: true, pulls: 1},
 			{name: "reuse without depsolve", scenario: "aib-fail", policy: "reuse", pulls: 1, skipAIB: true},
 			{name: "reuse cache miss builds", scenario: "missing", policy: "reuse", pulls: 1, pushes: 1},
 			{name: "force overrides reuse", scenario: "unchanged", policy: "reuse", force: true, pulls: 1, pushes: 1},
@@ -85,7 +86,7 @@ func TestBuilderCache(t *testing.T) {
 func assertBuilderCacheSuccess(t *testing.T, entrypoint string, tc builderCacheCase, dir, out string) {
 	t.Helper()
 	pulls := tc.pulls
-	if entrypoint == "prepare" && !tc.skipAIB {
+	if entrypoint == "prepare" && !tc.skipAIB && !tc.reusesLocal {
 		pulls--
 	}
 	if entrypoint == "prepare" && tc.skipAIB {

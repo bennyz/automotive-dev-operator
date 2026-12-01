@@ -22,8 +22,6 @@ echo "============================"
 
 # Install AWS CLI if not present
 if ! command -v aws >/dev/null 2>&1; then
-  echo "Installing AWS CLI..."
-
   # Detect architecture
   case "$(uname -m)" in
     x86_64) ARCH="x86_64" ;;
@@ -33,6 +31,19 @@ if ! command -v aws >/dev/null 2>&1; then
       exit 1
       ;;
   esac
+
+  CACHED_AWS_DIR=""
+  if [ -n "${SHARED_CACHE_PATH:-}" ] && [ -d "$SHARED_CACHE_PATH" ]; then
+    CACHED_AWS_DIR="${SHARED_CACHE_PATH}/tools/aws-cli-${ARCH}"
+    if [ -x "${CACHED_AWS_DIR}/v2/current/bin/aws" ]; then
+      export PATH="${CACHED_AWS_DIR}/v2/current/bin:$PATH"
+      echo "AWS CLI loaded from node cache: $(aws --version)"
+    fi
+  fi
+fi
+
+if ! command -v aws >/dev/null 2>&1; then
+  echo "Installing AWS CLI..."
 
   AWS_CLI_URL="https://awscli.amazonaws.com/awscli-exe-linux-${ARCH}.zip"
 
@@ -51,18 +62,37 @@ if ! command -v aws >/dev/null 2>&1; then
   chmod +x ./aws/install
   chmod -R +x ./aws/dist/ 2>/dev/null || true
 
-  # Install AWS CLI to a location we can write to
-  if [ -w /usr/local/bin ] && [ -w /usr/local ]; then
-    # If we have write access, install normally
-    ./aws/install --bin-dir /usr/local/bin --install-dir /usr/local/aws-cli
-  else
-    # Otherwise install to home directory and add to PATH
-    mkdir -p "$HOME/.local/bin" "$HOME/.local/aws-cli"
-    ./aws/install --bin-dir "$HOME/.local/bin" --install-dir "$HOME/.local/aws-cli" --update
-    export PATH="$HOME/.local/bin:$PATH"
-    # Ensure installed binaries are executable
-    chmod +x "$HOME/.local/bin/aws" 2>/dev/null || true
-    chmod -R +x "$HOME/.local/aws-cli/" 2>/dev/null || true
+  # Install AWS CLI into node cache if available and writable, else local install
+  if [ -n "${CACHED_AWS_DIR:-}" ] && mkdir -p "${SHARED_CACHE_PATH}/tools" 2>/dev/null && [ -w "${SHARED_CACHE_PATH}/tools" ]; then
+    TMP_AWS_DIR="${CACHED_AWS_DIR}.tmp.$$"
+    mkdir -p "$TMP_AWS_DIR/bin"
+    if ./aws/install --bin-dir "$TMP_AWS_DIR/bin" --install-dir "$TMP_AWS_DIR" >/dev/null 2>&1; then
+      chmod -R a+rX "$TMP_AWS_DIR" 2>/dev/null || true
+      if mv -T "$TMP_AWS_DIR" "$CACHED_AWS_DIR" 2>/dev/null; then
+        export PATH="${CACHED_AWS_DIR}/v2/current/bin:$PATH"
+      else
+        rm -rf "$TMP_AWS_DIR"
+        [ -x "${CACHED_AWS_DIR}/v2/current/bin/aws" ] && export PATH="${CACHED_AWS_DIR}/v2/current/bin:$PATH"
+      fi
+    else
+      rm -rf "$TMP_AWS_DIR"
+    fi
+  fi
+
+  if ! command -v aws >/dev/null 2>&1; then
+    # Install AWS CLI to a location we can write to
+    if [ -w /usr/local/bin ] && [ -w /usr/local ]; then
+      # If we have write access, install normally
+      ./aws/install --bin-dir /usr/local/bin --install-dir /usr/local/aws-cli
+    else
+      # Otherwise install to home directory and add to PATH
+      mkdir -p "$HOME/.local/bin" "$HOME/.local/aws-cli"
+      ./aws/install --bin-dir "$HOME/.local/bin" --install-dir "$HOME/.local/aws-cli" --update
+      export PATH="$HOME/.local/bin:$PATH"
+      # Ensure installed binaries are executable
+      chmod +x "$HOME/.local/bin/aws" 2>/dev/null || true
+      chmod -R +x "$HOME/.local/aws-cli/" 2>/dev/null || true
+    fi
   fi
 
   rm -rf aws awscliv2.zip

@@ -222,9 +222,9 @@ type AIBSpec struct {
 
 	// BuilderCachePolicy controls automatic helper freshness checks. Validate checks
 	// resolved inputs online; reuse accepts a cached digest without depsolving.
+	// When unset, falls back to OperatorConfig.spec.osBuilds.defaultBuilderCachePolicy (default: validate).
 	// Cache misses still build online. RebuildBuilder overrides this policy.
 	// +kubebuilder:validation:Enum=validate;reuse
-	// +kubebuilder:default=validate
 	// +optional
 	BuilderCachePolicy string `json:"builderCachePolicy,omitempty"`
 

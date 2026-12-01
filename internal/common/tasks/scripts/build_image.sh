@@ -3,8 +3,8 @@
 
 set -o pipefail
 
-WORKSPACE_PATH="$(workspaces.shared-workspace.path)"
-MANIFEST_CONFIG_PATH="$(workspaces.manifest-config-workspace.path)"
+: "${WORKSPACE_PATH:=/workspace/shared}"
+: "${MANIFEST_CONFIG_PATH:=/workspace/manifest-config}"
 BUILD_START_TIME=$(date +%s)
 
 : "${BUILD_MODE:=bootc}"
@@ -25,6 +25,9 @@ BUILD_START_TIME=$(date +%s)
 : "${HERMETO_PREFETCH:=false}"
 : "${RESOLVE_ONLY:=false}"
 : "${HERMETO_IMAGE:=}"
+: "${SHARED_CACHE_PATH:=}"
+: "${SHARED_CACHE_MAX_SIZE:=20GB}"
+: "${SHARED_CACHE_DISK_MAX_SIZE:=10GB}"
 
 BUILD_DIR=""
 LOCAL_BUILDER_IMAGE=""
@@ -35,6 +38,7 @@ AIB_METADATA_PID=""
 AIB_METADATA_FINISHED=false
 RESTORE_TMPDIR=""
 CONTAINER_OCI_DIR=""
+BOOTC_ARCHIVE_FILE=""
 AIB_COMMAND=""
 AIB_VERSION=""
 AIB_IMAGE_PINNED=""
@@ -42,6 +46,19 @@ FINAL_NAME=""
 AIB_BUILD_NETWORK_DISABLED=false
 AIB_SOURCE_PREFETCH_REQUIRED=false
 BUILDER_AUTH_FILE=""
+BUILDER_LOCAL_READY=false
+DEFERRED_BUILDER_LOAD=false
+SHARED_CACHE_ACTIVE=false
+SHARED_ARCH_CACHE=""
+SHARED_OSBUILD_STORE=""
+SHARED_DNF_CACHE=""
+SHARED_BUILDERS_CACHE=""
+SHARED_DISK_CACHE=""
+SHARED_OSBUILD_MOUNTED=false
+DISK_CACHE_HIT=false
+DISK_CACHE_KEY=""
+CACHED_ARTIFACT_DIGEST=""
+STREAMED_ARTIFACT_DIGEST=""
 WORKSPACE_PEAK_FILE="/tmp/workspace-peak-bytes"
 WORKSPACE_SAMPLER_PID=""
 NETWORK_RX_START=""
@@ -61,7 +78,11 @@ cleanup() {
   stop_workspace_sampler
   [ -z "$RESTORE_TMPDIR" ] || rm -rf "$RESTORE_TMPDIR"
   [ -z "$CONTAINER_OCI_DIR" ] || rm -rf "$CONTAINER_OCI_DIR"
+  [ -z "${BOOTC_ARCHIVE_FILE:-}" ] || rm -f "$BOOTC_ARCHIVE_FILE"
   [ -z "${BUILDER_AUTH_FILE:-}" ] || rm -f "$BUILDER_AUTH_FILE"
+  if [ "${SHARED_OSBUILD_MOUNTED:-false}" = "true" ] && [ -n "${BUILD_DIR:-}" ]; then
+    umount -l "$BUILD_DIR/osbuild_store/stage" "$BUILD_DIR/osbuild_store" 2>/dev/null || true
+  fi
 
   return "$status"
 }
@@ -304,7 +325,26 @@ MANIFEST_FILE=$(cat /tekton/results/manifest-file-path)
 [ -f "$MANIFEST_FILE" ] || fail "manifest file not found at $MANIFEST_FILE"
 echo "Using manifest file: $MANIFEST_FILE"
 
+OSBUILD_EXTRA_CHECKPOINTS_LIST="bootc-tree,ostree-tree,ostree-commit,bootc-archive,composefs-tree,bootc-builder-archive,image-tree,image"
+
+sync_shared_dnf_cache() {
+  [ "${SHARED_CACHE_ACTIVE:-false}" = "true" ] || return 0
+  [ -n "${SHARED_DNF_CACHE:-}" ] && [ -d "$BUILD_DIR/dnf-cache" ] || return 0
+  (
+    flock -n 9 || exit 0
+    cp -a "$BUILD_DIR/dnf-cache/." "$SHARED_DNF_CACHE/" 2>/dev/null || true
+  ) 9>"$SHARED_ARCH_CACHE/.dnf-cache.lock"
+}
+
 prepare_build_directory() {
+  if [ -n "$SHARED_CACHE_PATH" ] && [ -d "$SHARED_CACHE_PATH" ] \
+    && [ "$USE_PERSISTENT_CACHE" != "true" ] \
+    && [ "$SECURE_BUILD" != "true" ] \
+    && [ "$REPRODUCIBLE" != "true" ] \
+    && [ -z "$RESTORE_SOURCES_REF" ]; then
+    SHARED_CACHE_ACTIVE=true
+  fi
+
   if [ "$USE_PERSISTENT_CACHE" = "true" ]; then
     BUILD_DIR="$WORKSPACE_PATH/build-cache"
 
@@ -312,8 +352,11 @@ prepare_build_directory() {
     mkdir -p "$BUILD_DIR"
     echo "Using persistent build cache at $BUILD_DIR"
 
-    find "$BUILD_DIR" -type d -perm /2000 -exec chmod g-s {} + 2>/dev/null || true
-    chown -R :0 "$BUILD_DIR" 2>/dev/null || true
+    if [ ! -f "$BUILD_DIR/.ado-perms-init" ]; then
+      find "$BUILD_DIR" -type d -perm /2000 -exec chmod g-s {} + 2>/dev/null || true
+      chown -R :0 "$BUILD_DIR" 2>/dev/null || true
+      touch "$BUILD_DIR/.ado-perms-init" 2>/dev/null || true
+    fi
 
     echo "Cleaning stale artifacts from persistent workspace"
     find "$WORKSPACE_PATH" -mindepth 1 -maxdepth 1 \
@@ -324,9 +367,56 @@ prepare_build_directory() {
       -exec rm -rf -- {} +
 
     find "$BUILD_DIR" -maxdepth 1 -name 'image_output--*' -exec rm -rf -- {} +
+    export OSBUILD_CHECKPOINT_STORE="$BUILD_DIR/osbuild_store"
+    export OSBUILD_EXTRA_CHECKPOINTS="$OSBUILD_EXTRA_CHECKPOINTS_LIST"
+  elif [ "$SHARED_CACHE_ACTIVE" = "true" ]; then
+    BUILD_DIR="/_build"
+    chmod g-s "$BUILD_DIR" 2>/dev/null || true
+
+    # Allow push pods (container_t under SELinux) to access shared tool binaries while keeping build dirs private.
+    chmod 0755 "$SHARED_CACHE_PATH" 2>/dev/null || true
+    mkdir -p "$SHARED_CACHE_PATH/tools"
+    chmod 1777 "$SHARED_CACHE_PATH/tools" 2>/dev/null || true
+    chcon -t container_file_t "$SHARED_CACHE_PATH" 2>/dev/null || true
+    chcon -R -t container_file_t "$SHARED_CACHE_PATH/tools" 2>/dev/null || true
+
+    SHARED_ARCH_CACHE="$SHARED_CACHE_PATH/$ARCH"
+    SHARED_OSBUILD_STORE="$SHARED_ARCH_CACHE/osbuild_store"
+    SHARED_DNF_CACHE="$SHARED_ARCH_CACHE/dnf-cache"
+    SHARED_BUILDERS_CACHE="$SHARED_ARCH_CACHE/builders"
+    SHARED_DISK_CACHE="$SHARED_ARCH_CACHE/disk-cache"
+    mkdir -p "$SHARED_OSBUILD_STORE/stage" "$SHARED_OSBUILD_STORE/tmp" \
+      "$SHARED_DNF_CACHE" "$SHARED_BUILDERS_CACHE" "$SHARED_DISK_CACHE"
+    mkdir -p "$BUILD_DIR/osbuild_store" "$BUILD_DIR/dnf-cache"
+
+    echo "Using node-local shared build cache at $SHARED_ARCH_CACHE (max-size=${SHARED_CACHE_MAX_SIZE})"
+    mount --bind "$SHARED_OSBUILD_STORE" "$BUILD_DIR/osbuild_store"
+    mount --make-private "$BUILD_DIR/osbuild_store" 2>/dev/null || true
+    SHARED_OSBUILD_MOUNTED=true
+
+    # Mount pod-private tmpfs over stage/ so concurrent pods never collide,
+    # non-checkpointed stages run at RAM speed, and crashes leave no orphan trees on node disk.
+    # Leave tmp/ on the same filesystem as sources/ because osbuild hard-links source RPMs into tmp/.
+    if [ -n "${VAR_TMP_SIZE:-}" ]; then
+      mount -t tmpfs -o "size=${VAR_TMP_SIZE%i}" tmpfs "$BUILD_DIR/osbuild_store/stage"
+    else
+      mount -t tmpfs tmpfs "$BUILD_DIR/osbuild_store/stage"
+    fi
+
+    if [ -n "$(ls -A "$SHARED_DNF_CACHE" 2>/dev/null)" ]; then
+      echo "Seeding DNF metadata cache from node cache"
+      (
+        flock -s 9
+        cp -a "$SHARED_DNF_CACHE/." "$BUILD_DIR/dnf-cache/" 2>/dev/null || true
+      ) 9>"$SHARED_ARCH_CACHE/.dnf-cache.lock"
+    fi
+
+    export OSBUILD_CHECKPOINT_STORE="$BUILD_DIR/osbuild_store"
+    export OSBUILD_EXTRA_CHECKPOINTS="$OSBUILD_EXTRA_CHECKPOINTS_LIST"
   else
     BUILD_DIR="/_build"
     chmod g-s "$BUILD_DIR" 2>/dev/null || true
+    export OSBUILD_STRIP_CHECKPOINTS=true
   fi
 }
 
@@ -611,11 +701,13 @@ prepare_builder_if_needed() {
       echo "WARNING: bootc helper builder preparation is not covered by the application lockfile; only final AIB assembly is network-isolated"
     fi
     refresh_builder_image "$target_builder_image" "$LOCAL_BUILDER_IMAGE" "$BUILDER_AUTH_FILE" "${builder_args[@]}"
+    if declare -F sync_shared_dnf_cache >/dev/null 2>&1; then
+      sync_shared_dnf_cache
+    fi
   fi
 
   if [ "$PULLS_BUILDER" = "true" ]; then
     emit_progress "Pulling builder image" $((STEP_BUILD - 1)) "$PROGRESS_TOTAL"
-    echo "Pulling builder image: $BUILDER_IMAGE"
     if [ "$PREPARES_BUILDER" != "true" ]; then
       case "$BUILDER_IMAGE" in
         "$CLUSTER_REGISTRY_ROUTE/$NAMESPACE/aib-build@sha256:"*|"$INTERNAL_REGISTRY/$NAMESPACE/aib-build@sha256:"*|\
@@ -634,15 +726,30 @@ prepare_builder_if_needed() {
           ;;
       esac
     fi
-    # Pull the pinned registry manifest even after preparing locally: pushing may
-    # convert the manifest, and the consumed helper must match its recorded digest.
-    if ! pull_registry_image "$BUILDER_IMAGE" "containers-storage:$LOCAL_BUILDER_IMAGE"; then
-      if [ "$PREPARES_BUILDER" != "true" ]; then
-        fail "could not pull builder: $BUILDER_IMAGE"
+    if [ "${BUILDER_LOCAL_READY:-false}" = "true" ]; then
+      echo "Builder image already present in local storage: $BUILDER_IMAGE"
+    elif [ "${SPLIT_BUILD:-false}" = "true" ] && [ "${BUILDER_CACHE_POLICY:-validate}" = "reuse" ] && [ "${SHARED_CACHE_ACTIVE:-false}" = "true" ] && [ -f "$(builder_node_cache_dir "$BUILDER_IMAGE" 2>/dev/null)/manifest.json" ]; then
+      # In split bootc+disk builds with reuse policy, only to-disk-image needs the
+      # builder in local storage; defer loading until a disk-cache miss actually needs it.
+      echo "Deferring node-cached builder load until disk conversion: $BUILDER_IMAGE"
+      DEFERRED_BUILDER_LOAD=true
+    else
+      echo "Pulling builder image: $BUILDER_IMAGE"
+      if ! load_builder_from_node_cache "$BUILDER_IMAGE" "$LOCAL_BUILDER_IMAGE"; then
+        # Pull the pinned registry manifest after a push or reuse miss: pushing may
+        # convert the manifest, and the consumed helper must match its recorded digest.
+        if pull_registry_image "$BUILDER_IMAGE" "containers-storage:$LOCAL_BUILDER_IMAGE"; then
+          save_builder_to_node_cache "$BUILDER_IMAGE" "$LOCAL_BUILDER_IMAGE"
+        else
+          if [ "$PREPARES_BUILDER" != "true" ]; then
+            fail "could not pull builder: $BUILDER_IMAGE"
+          fi
+          echo "WARNING: could not pull prepared builder; rebuilding: $BUILDER_IMAGE" >&2
+          REBUILD_BUILDER=true refresh_builder_image "$target_builder_image" "$LOCAL_BUILDER_IMAGE" "$BUILDER_AUTH_FILE" "${builder_args[@]}"
+          pull_registry_image "$BUILDER_IMAGE" "containers-storage:$LOCAL_BUILDER_IMAGE" || fail "could not pull rebuilt builder: $BUILDER_IMAGE"
+          save_builder_to_node_cache "$BUILDER_IMAGE" "$LOCAL_BUILDER_IMAGE"
+        fi
       fi
-      echo "WARNING: could not pull prepared builder; rebuilding: $BUILDER_IMAGE" >&2
-      REBUILD_BUILDER=true refresh_builder_image "$target_builder_image" "$LOCAL_BUILDER_IMAGE" "$BUILDER_AUTH_FILE" "${builder_args[@]}"
-      pull_registry_image "$BUILDER_IMAGE" "containers-storage:$LOCAL_BUILDER_IMAGE" || fail "could not pull rebuilt builder: $BUILDER_IMAGE"
     fi
     BUILD_CONTAINER_ARGS=(--build-container "$LOCAL_BUILDER_IMAGE")
   fi
@@ -727,6 +834,8 @@ declare -a COMMON_BUILD_ARGS=(
 )
 if [ "$USE_PERSISTENT_CACHE" = "true" ]; then
   COMMON_BUILD_ARGS+=(--define "reproducible_image=true" --cache-max-size=unlimited)
+elif [ "$SHARED_CACHE_ACTIVE" = "true" ]; then
+  COMMON_BUILD_ARGS+=(--define "reproducible_image=true" --cache-max-size="${SHARED_CACHE_MAX_SIZE}")
 elif [ "$REPRODUCIBLE" = "true" ]; then
   COMMON_BUILD_ARGS+=(--define "reproducible_image=true")
 fi
@@ -842,6 +951,7 @@ if aib_command:
 manifest_entry["digest"], manifest_entry["size"] = update_blob(
     oci_dir, manifest_entry["digest"], manifest
 )
+manifest_entry.setdefault("annotations", {})["org.opencontainers.image.ref.name"] = "latest"
 index_path.write_text(json.dumps(index, indent=2))
 PYEOF
 }
@@ -852,12 +962,25 @@ prepare_container_image() {
 
   finish_aib_metadata_capture
   rm -f "$CONTAINER_PUSH_DIGEST_FILE"
-  CONTAINER_OCI_DIR=$(mktemp -d /tmp/bootc-oci.XXXXXX)
+  local oci_parent="/tmp"
+  if [ -n "${OSBUILD_RUN:-}" ] && [ -d "$OSBUILD_RUN" ] && [ -w "$OSBUILD_RUN" ]; then
+    oci_parent="${OSBUILD_RUN%/}"
+  fi
+  CONTAINER_OCI_DIR=$(mktemp -d "${oci_parent}/bootc-oci.XXXXXX")
   local prepare_start copy_done
   prepare_start=$(date +%s)
-  skopeo copy "containers-storage:$BOOTC_CONTAINER_NAME" "oci:${CONTAINER_OCI_DIR}:latest"
-  copy_done=$(date +%s)
-  log_elapsed "Container copy to OCI" "$prepare_start" "$copy_done"
+  if [ -n "${BOOTC_ARCHIVE_FILE:-}" ] && [ -f "$BOOTC_ARCHIVE_FILE" ]; then
+    tar -xf "$BOOTC_ARCHIVE_FILE" -C "$CONTAINER_OCI_DIR"
+    rm -f "$BOOTC_ARCHIVE_FILE"
+    BOOTC_ARCHIVE_FILE=""
+    chmod -R u+w "$CONTAINER_OCI_DIR" 2>/dev/null || true
+    copy_done=$(date +%s)
+    log_elapsed "Container extract to OCI" "$prepare_start" "$copy_done"
+  else
+    skopeo copy "containers-storage:$BOOTC_CONTAINER_NAME" "oci:${CONTAINER_OCI_DIR}:latest"
+    copy_done=$(date +%s)
+    log_elapsed "Container copy to OCI" "$prepare_start" "$copy_done"
+  fi
 
   annotate_oci_image "$CONTAINER_OCI_DIR"
   CONTAINER_IMAGE_BYTES=$(oci_image_bytes "$CONTAINER_OCI_DIR")
@@ -866,6 +989,61 @@ prepare_container_image() {
   [ -n "$CONTAINER_IMAGE_DIGEST" ] || fail "prepared container has no digest"
 
   log_elapsed "Container preparation" "$prepare_start"
+}
+
+compute_disk_cache_key() {
+  local container_digest="$1"
+  printf '%s\0' \
+    "v1" \
+    "$container_digest" \
+    "$BUILDER_IMAGE" \
+    "$ARCH" \
+    "$TARGET" \
+    "$EXPORT_FORMAT" \
+    "$COMPRESSION" \
+    "${AIB_EXTRA_ARGS[@]}" | sha256sum | cut -d' ' -f1
+}
+
+try_restore_disk_cache() {
+  local container_digest="$1"
+  [ "${SHARED_CACHE_ACTIVE:-false}" = "true" ] || return 1
+  [ "${SHARED_CACHE_DISK_MAX_SIZE:-0}" != "0" ] || return 1
+  [ -n "${SHARED_DISK_CACHE:-}" ] && [ -n "$container_digest" ] && [ -n "${BUILDER_IMAGE:-}" ] || return 1
+
+  DISK_CACHE_KEY=$(compute_disk_cache_key "$container_digest")
+  local entry="${SHARED_DISK_CACHE}/${DISK_CACHE_KEY}"
+  local restore_start
+  restore_start=$(date +%s)
+
+  if [ -f "$entry/artifact.bin" ] && [ -s "$entry/artifact.sha256" ]; then
+    local dest="$WORKSPACE_PATH/${EXPORT_FILE}${EXT_FILE}"
+    local tmp_dest="${dest}.tmp.$$"
+    if cp "$entry/artifact.bin" "$tmp_dest" && mv "$tmp_dest" "$dest"; then
+      ln -sfn "${EXPORT_FILE}${EXT_FILE}" "$WORKSPACE_PATH/disk.img"
+      FINAL_NAME="${EXPORT_FILE}${EXT_FILE}"
+      CACHED_ARTIFACT_DIGEST=$(cat "$entry/artifact.sha256")
+      DISK_CACHE_HIT=true
+      touch "$entry/.last-used" 2>/dev/null || true
+      log_elapsed "Disk artifact restored from node cache" "$restore_start"
+      return 0
+    fi
+    rm -f "$tmp_dest"
+  elif [ -d "$entry/parts" ] && [ -s "$entry/parts.sha256" ]; then
+    local final_compressed_name="${EXPORT_FILE}${EXT_DIR}"
+    local parts_dir="$WORKSPACE_PATH/${final_compressed_name}-parts"
+    rm -rf "$parts_dir"
+    if cp -a "$entry/parts" "$parts_dir"; then
+      FINAL_NAME="$final_compressed_name"
+      CACHED_ARTIFACT_DIGEST=$(cat "$entry/parts.sha256")
+      DISK_CACHE_HIT=true
+      touch "$entry/.last-used" 2>/dev/null || true
+      log_elapsed "Disk partition artifacts restored from node cache" "$restore_start"
+      return 0
+    fi
+    rm -rf "$parts_dir"
+  fi
+
+  return 1
 }
 
 import_container_for_disk() {
@@ -911,8 +1089,16 @@ wait_for_container_push() {
 
 run_bootc() {
   local -a disk_output_args=()
+  local -a archive_args=()
+  local container_target="$BOOTC_CONTAINER_NAME"
   if [ "$NEEDS_DISK" = "true" ] && [ "$SPLIT_BUILD" = "false" ]; then
     disk_output_args=("/output/${EXPORT_FILE}")
+  fi
+  if [ "${NEEDS_PUSH:-false}" = "true" ]; then
+    BOOTC_ARCHIVE_FILE="${BUILD_DIR:-/tmp}/bootc-image.oci-archive"
+    rm -f "$BOOTC_ARCHIVE_FILE"
+    archive_args=(--oci-archive)
+    container_target="$BOOTC_ARCHIVE_FILE"
   fi
 
   local -a build_args=(
@@ -925,46 +1111,61 @@ run_bootc() {
     build_args+=("${FORMAT_ARGS[@]}")
   fi
   build_args+=(
+    "${archive_args[@]}"
     "${BUILD_CONTAINER_ARGS[@]}"
     "${CUSTOM_DEFS_ARGS[@]}"
     "${AIB_EXTRA_ARGS[@]}"
     "${LOCKFILE_ARGS[@]}"
     "${ROOT_PASSWORD_ARGS[@]}"
     "$MANIFEST_FILE"
-    "$BOOTC_CONTAINER_NAME"
+    "$container_target"
     "${disk_output_args[@]}"
   )
 
   local -a command=(aib --verbose build "${build_args[@]}")
   prefetch_locked_sources aib "${build_args[@]}"
   run_aib_command "Running bootc build" "${command[@]}"
+  if declare -F sync_shared_dnf_cache >/dev/null 2>&1; then
+    sync_shared_dnf_cache
+  fi
   prepare_container_image
   start_container_push
 
   if [ "$SPLIT_BUILD" = "true" ]; then
-    import_container_for_disk
-    local disk_start
-    disk_start=$(date +%s)
-    # Conversion consumes the prepared image and remains network-isolated,
-    # but the primary build command is the provenance-bearing operation.
-    run_aib_followup_command "Creating disk image" aib --verbose to-disk-image \
-      "${FORMAT_ARGS[@]}" \
-      "${BUILD_CONTAINER_ARGS[@]}" \
-      "${AIB_EXTRA_ARGS[@]}" \
-      "$BOOTC_CONTAINER_NAME" \
-      "/output/${EXPORT_FILE}"
-    log_elapsed "Disk creation" "$disk_start"
+    if declare -F try_restore_disk_cache >/dev/null 2>&1 && try_restore_disk_cache "${CONTAINER_IMAGE_DIGEST:-}"; then
+      echo "Skipped disk creation using cached artifact for $CONTAINER_IMAGE_DIGEST"
+    else
+      if [ "${DEFERRED_BUILDER_LOAD:-false}" = "true" ]; then
+        if ! load_builder_from_node_cache "$BUILDER_IMAGE" "$LOCAL_BUILDER_IMAGE"; then
+          pull_registry_image "$BUILDER_IMAGE" "containers-storage:$LOCAL_BUILDER_IMAGE" || fail "could not pull builder: $BUILDER_IMAGE"
+          save_builder_to_node_cache "$BUILDER_IMAGE" "$LOCAL_BUILDER_IMAGE"
+        fi
+        DEFERRED_BUILDER_LOAD=false
+      fi
+      import_container_for_disk
+      local disk_start
+      disk_start=$(date +%s)
+      # Conversion consumes the prepared image and remains network-isolated,
+      # but the primary build command is the provenance-bearing operation.
+      run_aib_followup_command "Creating disk image" aib --verbose to-disk-image \
+        "${FORMAT_ARGS[@]}" \
+        "${BUILD_CONTAINER_ARGS[@]}" \
+        "${AIB_EXTRA_ARGS[@]}" \
+        "$BOOTC_CONTAINER_NAME" \
+        "/output/${EXPORT_FILE}"
+      log_elapsed "Disk creation" "$disk_start"
+    fi
   fi
 }
 
 run_traditional() {
   local -a build_args=(
-    "${CUSTOM_DEFS_ARGS[@]}"
     --distro "$DISTRO"
     --target "$TARGET"
     --arch="$ARCH"
     "${FORMAT_ARGS[@]}"
     "${COMMON_BUILD_ARGS[@]}"
+    "${CUSTOM_DEFS_ARGS[@]}"
     "${AIB_EXTRA_ARGS[@]}"
     "${LOCKFILE_ARGS[@]}"
     "${ROOT_PASSWORD_ARGS[@]}"
@@ -974,6 +1175,9 @@ run_traditional() {
   local -a command=(aib-dev --verbose build "${build_args[@]}")
   prefetch_locked_sources aib-dev "${build_args[@]}"
   run_aib_command "Running $BUILD_MODE build" "${command[@]}"
+  if declare -F sync_shared_dnf_cache >/dev/null 2>&1; then
+    sync_shared_dnf_cache
+  fi
 }
 
 run_disk() {
@@ -1006,19 +1210,37 @@ finish_aib_metadata_capture
 
 compress_stream() {
   case "$COMPRESSION" in
-    gzip) "$GZIP_COMPRESSOR" -c ;;
+    gzip) "$GZIP_COMPRESSOR" -1 -c ;;
     xz) xz -T0 -c ;;
   esac
 }
 
 compress_file_atomic() {
-  local source="$1" destination="$2"
+  local source="$1" destination="$2" sha_out="${3:-}"
   local temporary="${destination}.tmp.$$"
   rm -f "$temporary"
 
-  if ! compress_stream < "$source" > "$temporary"; then
-    rm -f "$temporary"
-    return 1
+  if [ -n "$sha_out" ]; then
+    local fifo="${temporary}.sha.fifo"
+    rm -f "$fifo" "$sha_out"
+    mkfifo "$fifo"
+    sha256sum < "$fifo" | cut -d' ' -f1 > "$sha_out" &
+    local sha_pid=$!
+    if ! compress_stream < "$source" | tee "$fifo" > "$temporary"; then
+      wait "$sha_pid" 2>/dev/null || true
+      rm -f "$temporary" "$fifo" "$sha_out"
+      return 1
+    fi
+    if ! wait "$sha_pid"; then
+      rm -f "$temporary" "$fifo" "$sha_out"
+      return 1
+    fi
+    rm -f "$fifo"
+  else
+    if ! compress_stream < "$source" > "$temporary"; then
+      rm -f "$temporary"
+      return 1
+    fi
   fi
   mv "$temporary" "$destination"
 }
@@ -1041,6 +1263,8 @@ finalize_directory_artifact() {
   local parts_dir="$WORKSPACE_PATH/${final_compressed_name}-parts"
   local parts_count=0 item base uncompressed_size
   local -a items=()
+  local -a pids=()
+  local max_jobs=4
 
   rm -rf "$parts_dir"
   mkdir -p "$parts_dir"
@@ -1053,17 +1277,26 @@ finalize_directory_artifact() {
     base=$(basename "$item")
     if [ -f "$item" ]; then
       uncompressed_size=$($GET_SIZE_CMD "$item" 2>/dev/null || true)
-      compress_file_atomic "$item" "$parts_dir/${base}${EXT_FILE}" \
-        || fail "failed to compress $item"
       if [ -n "$uncompressed_size" ]; then
         printf '%s\n' "$uncompressed_size" > "$parts_dir/${base}${EXT_FILE}.size"
       fi
+      compress_file_atomic "$item" "$parts_dir/${base}${EXT_FILE}" &
+      pids+=($!)
       parts_count=$((parts_count + 1))
     elif [ -d "$item" ]; then
-      tar_path_atomic /output "${EXPORT_FILE}/${base}" "$parts_dir/${base}${EXT_DIR}" \
-        || fail "failed to archive $item"
+      tar_path_atomic /output "${EXPORT_FILE}/${base}" "$parts_dir/${base}${EXT_DIR}" &
+      pids+=($!)
       parts_count=$((parts_count + 1))
     fi
+    if [ "${#pids[@]}" -ge "$max_jobs" ]; then
+      wait "${pids[0]}" || fail "failed to compress partition artifact"
+      pids=("${pids[@]:1}")
+    fi
+  done
+
+  local pid
+  for pid in "${pids[@]}"; do
+    wait "$pid" || fail "failed to compress partition artifact"
   done
 
   if [ "$parts_count" -gt 0 ]; then
@@ -1080,7 +1313,14 @@ finalize_directory_artifact() {
 }
 
 finalize_artifact() {
+  if [ "$DISK_CACHE_HIT" = "true" ]; then
+    write_result artifact-filename "$FINAL_NAME"
+    cp "$BUILD_DIR/image.json" "$WORKSPACE_PATH/image.json" || echo "Failed to copy image.json"
+    return 0
+  fi
+
   FINAL_NAME=""
+  STREAMED_ARTIFACT_DIGEST=""
 
   if [ "$NEEDS_DISK" = "true" ]; then
     local source="/output/${EXPORT_FILE}"
@@ -1090,8 +1330,15 @@ finalize_artifact() {
     if [ -d "$source" ]; then
       finalize_directory_artifact "$source"
     else
-      compress_file_atomic "$source" "$WORKSPACE_PATH/${EXPORT_FILE}${EXT_FILE}" \
+      local sha_file="/tmp/artifact-stream.sha256.$$"
+      compress_file_atomic "$source" "$WORKSPACE_PATH/${EXPORT_FILE}${EXT_FILE}" "$sha_file" \
         || fail "failed to compress $source"
+      local streamed_hex
+      streamed_hex=$(cat "$sha_file" 2>/dev/null || true)
+      rm -f "$sha_file"
+      if [[ "$streamed_hex" =~ ^[a-f0-9]{64}$ ]]; then
+        STREAMED_ARTIFACT_DIGEST="sha256:${streamed_hex}"
+      fi
       rm -f "$source"
       ln -sfn "${EXPORT_FILE}${EXT_FILE}" "$WORKSPACE_PATH/disk.img"
       FINAL_NAME="${EXPORT_FILE}${EXT_FILE}"
@@ -1108,12 +1355,99 @@ finalize_artifact() {
 
 finalize_artifact
 
+save_disk_cache() {
+  local key="$1" digest="$2"
+  [ "${SHARED_CACHE_ACTIVE:-false}" = "true" ] || return 0
+  [ "${SHARED_CACHE_DISK_MAX_SIZE:-0}" != "0" ] || return 0
+  [ -n "${SHARED_DISK_CACHE:-}" ] && [ -n "$key" ] && [ -n "$digest" ] || return 0
+
+  local entry="${SHARED_DISK_CACHE}/${key}"
+  [ ! -d "$entry" ] || return 0
+
+  mkdir -p "$SHARED_DISK_CACHE" 2>/dev/null || return 0
+  local tmp_entry
+  tmp_entry=$(mktemp -d "${SHARED_DISK_CACHE}/.tmp-XXXXXX" 2>/dev/null) || return 0
+
+  local parts_dir="$WORKSPACE_PATH/${FINAL_NAME}-parts"
+  local copied=false
+  if [ -d "$parts_dir" ] && [ -n "$(ls -A "$parts_dir" 2>/dev/null)" ]; then
+    if cp -a "$parts_dir" "$tmp_entry/parts" 2>/dev/null; then
+      printf '%s\n' "$digest" > "$tmp_entry/parts.sha256"
+      copied=true
+    fi
+  elif [ -f "$WORKSPACE_PATH/$FINAL_NAME" ]; then
+    if cp "$WORKSPACE_PATH/$FINAL_NAME" "$tmp_entry/artifact.bin" 2>/dev/null; then
+      printf '%s\n' "$digest" > "$tmp_entry/artifact.sha256"
+      copied=true
+    fi
+  fi
+
+  if [ "$copied" != "true" ]; then
+    rm -rf "$tmp_entry"
+    return 0
+  fi
+
+  touch "$tmp_entry/.last-used" 2>/dev/null || true
+  if ! mv -T "$tmp_entry" "$entry" 2>/dev/null; then
+    rm -rf "$tmp_entry"
+  fi
+
+  # Enforce LRU size limit on node-local disk cache.
+  python3 - "$SHARED_DISK_CACHE" "$SHARED_CACHE_DISK_MAX_SIZE" <<'PYEOF' 2>/dev/null || true
+import os, re, shutil, sys
+
+root, limit_str = sys.argv[1], sys.argv[2].strip()
+if limit_str.lower() == "unlimited":
+    sys.exit(0)
+m = re.fullmatch(r"(\d+)\s*([kKmMgGtT]?)(i?[bB]?)", limit_str)
+if not m:
+    sys.exit(0)
+val = int(m.group(1))
+unit = m.group(2).upper()
+mult = {"": 1, "K": 1000, "M": 1000**2, "G": 1000**3, "T": 1000**4}
+if m.group(3).lower().startswith("i"):
+    mult = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}
+limit = val * mult[unit]
+
+def dir_size(p):
+    total = 0
+    for dirpath, _, filenames in os.walk(p):
+        for fn in filenames:
+            try:
+                total += os.path.getsize(os.path.join(dirpath, fn))
+            except OSError:
+                pass
+    return total
+
+entries = []
+total = 0
+for name in os.listdir(root):
+    if name.startswith("."):
+        continue
+    path = os.path.join(root, name)
+    if not os.path.isdir(path):
+        continue
+    marker = os.path.join(path, ".last-used")
+    mtime = os.path.getmtime(marker) if os.path.exists(marker) else os.path.getmtime(path)
+    sz = dir_size(path)
+    total += sz
+    entries.append((mtime, sz, path))
+
+entries.sort()  # oldest first
+for _, sz, path in entries:
+    if total <= limit:
+        break
+    shutil.rmtree(path, ignore_errors=True)
+    total -= sz
+PYEOF
+}
+
 record_artifact_integrity() {
   [ -n "$FINAL_NAME" ] || return 0
   [ "$FINAL_NAME" != "container:$CONTAINER_PUSH" ] || return 0
 
   local parts_dir="$WORKSPACE_PATH/${FINAL_NAME}-parts"
-  if [ -d "$parts_dir" ]; then
+  if [ "$DISK_CACHE_HIT" != "true" ] && [ -d "$parts_dir" ]; then
     case "$TARGET" in
       ride4*|ridesx4*)
         local a_file b_file
@@ -1128,11 +1462,20 @@ record_artifact_integrity() {
     esac
   fi
 
-  local digest
-  digest=$(compute_artifact_digest "$parts_dir" "$WORKSPACE_PATH/$FINAL_NAME")
+  local digest=""
+  if [ -n "$CACHED_ARTIFACT_DIGEST" ]; then
+    digest="$CACHED_ARTIFACT_DIGEST"
+  elif [ -n "$STREAMED_ARTIFACT_DIGEST" ] && [ ! -d "$parts_dir" ]; then
+    digest="$STREAMED_ARTIFACT_DIGEST"
+  else
+    digest=$(compute_artifact_digest "$parts_dir" "$WORKSPACE_PATH/$FINAL_NAME")
+  fi
   if [ -n "$digest" ]; then
     echo "Artifact integrity digest: $digest"
     write_result ARTIFACT_INTEGRITY_DIGEST "$digest"
+    if [ "$DISK_CACHE_HIT" != "true" ] && [ -n "$DISK_CACHE_KEY" ]; then
+      save_disk_cache "$DISK_CACHE_KEY" "$digest"
+    fi
   fi
 }
 

@@ -752,5 +752,5 @@ func addSealedFlags(cmd *cobra.Command, opts Options, defaultServer string) {
 
 func addBuilderCacheFlags(cmd *cobra.Command, build *commandopts.Build) {
 	cmd.Flags().BoolVar(&build.RebuildBuilder, "rebuild-builder", false, "force rebuild of the bootc builder image")
-	cmd.Flags().StringVar(&build.BuilderCachePolicy, "builder-cache-policy", "validate", "builder cache policy: validate freshness online, or reuse a cached helper without depsolving (cache misses still build; --rebuild-builder overrides)")
+	cmd.Flags().StringVar(&build.BuilderCachePolicy, "builder-cache-policy", "", "builder cache policy: validate freshness online, or reuse a cached helper without depsolving (defaults to cluster setting or validate; cache misses still build; --rebuild-builder overrides)")
 }

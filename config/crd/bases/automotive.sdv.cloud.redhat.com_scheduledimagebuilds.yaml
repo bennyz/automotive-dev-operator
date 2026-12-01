@@ -109,10 +109,10 @@ spec:
                               type: string
                             type: array
                           builderCachePolicy:
-                            default: validate
                             description: |-
                               BuilderCachePolicy controls automatic helper freshness checks. Validate checks
                               resolved inputs online; reuse accepts a cached digest without depsolving.
+                              When unset, falls back to OperatorConfig.spec.osBuilds.defaultBuilderCachePolicy (default: validate).
                               Cache misses still build online. RebuildBuilder overrides this policy.
                             enum:
                             - validate

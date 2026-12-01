@@ -80,6 +80,18 @@ const (
 	// DefaultRegistryTokenLifetimeSeconds is the default SA token lifetime for internal registry auth.
 	DefaultRegistryTokenLifetimeSeconds int64 = 4 * 3600 // 4 hours
 
+	// DefaultSharedCacheHostPath is the default node-local directory path for shared OS build caches.
+	DefaultSharedCacheHostPath = "/var/cache/automotive-dev-operator"
+
+	// DefaultSharedCacheMaxSize is the default per-architecture osbuild object store cache limit.
+	DefaultSharedCacheMaxSize = "20GB"
+
+	// DefaultSharedCacheDiskMaxSize is the default per-architecture bootc disk artifact cache limit.
+	DefaultSharedCacheDiskMaxSize = "10GB"
+
+	// DefaultBuilderCachePolicyDefault is the default bootc helper cache policy when unset.
+	DefaultBuilderCachePolicyDefault = "validate"
+
 	// NoExpireAnnotation prevents automatic expiry when set to "true" on an ImageBuild
 	NoExpireAnnotation = "automotive.sdv.cloud.redhat.com/no-expire"
 
@@ -929,6 +941,67 @@ type OSBuildsConfig struct {
 	// +kubebuilder:validation:Minimum=1
 	// +optional
 	RegistryTokenLifetimeSeconds int64 `json:"registryTokenLifetimeSeconds,omitempty"`
+
+	// SharedCache configures a node-local hostPath cache shared across build pods on the same node
+	// (osbuild checkpoints, RPM source blobs, DNF metadata, builder images, disk image cache, and CLI tools).
+	// Automatically disabled for SecureBuild, Reproducible, RestoreSourcesRef, and per-build BuildCachePVC builds.
+	// +optional
+	SharedCache *SharedCacheConfig `json:"sharedCache,omitempty"`
+
+	// DefaultBuilderCachePolicy sets the default freshness policy for cached bootc helper builder images
+	// when an ImageBuild does not specify spec.aib.builderCachePolicy.
+	// Valid values: "validate" (default), "reuse".
+	// +kubebuilder:validation:Enum=validate;reuse
+	// +optional
+	DefaultBuilderCachePolicy string `json:"defaultBuilderCachePolicy,omitempty"`
+}
+
+// SharedCacheConfig configures node-local hostPath caching shared across build pods.
+type SharedCacheConfig struct {
+	// Enabled mounts a node-local hostPath cache into build and artifact push tasks.
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+
+	// HostPath is the absolute path on the node where shared cache data is stored.
+	// Default: "/var/cache/automotive-dev-operator"
+	// +kubebuilder:validation:Pattern=`^/[a-zA-Z0-9._/-]+$`
+	// +optional
+	HostPath string `json:"hostPath,omitempty"`
+
+	// MaxSize sets the osbuild object store cache size limit per architecture (e.g., "20GB", "50GiB", "unlimited").
+	// Default: "20GB"
+	// +optional
+	MaxSize string `json:"maxSize,omitempty"`
+
+	// DiskCacheMaxSize sets the content-addressed bootc disk artifact cache size limit per architecture.
+	// Set to "0" to disable disk artifact caching while keeping osbuild/DNF/builder/tool caches enabled.
+	// Default: "10GB"
+	// +optional
+	DiskCacheMaxSize string `json:"diskCacheMaxSize,omitempty"`
+}
+
+// GetHostPath returns the node hostPath for the shared cache, falling back to the default.
+func (c *SharedCacheConfig) GetHostPath() string {
+	if c != nil && c.HostPath != "" {
+		return c.HostPath
+	}
+	return DefaultSharedCacheHostPath
+}
+
+// GetMaxSize returns the osbuild cache max size string, falling back to the default.
+func (c *SharedCacheConfig) GetMaxSize() string {
+	if c != nil && c.MaxSize != "" {
+		return c.MaxSize
+	}
+	return DefaultSharedCacheMaxSize
+}
+
+// GetDiskCacheMaxSize returns the disk artifact cache max size string, falling back to the default.
+func (c *SharedCacheConfig) GetDiskCacheMaxSize() string {
+	if c != nil && c.DiskCacheMaxSize != "" {
+		return c.DiskCacheMaxSize
+	}
+	return DefaultSharedCacheDiskMaxSize
 }
 
 // CertificateSourceRef references a Secret or ConfigMap that contains trusted CA certificates.
@@ -1007,6 +1080,19 @@ func (c *OSBuildsConfig) GetUsePVCScratchVolumes() bool {
 		return *c.UsePVCScratchVolumes
 	}
 	return true
+}
+
+// GetSharedCacheEnabled returns whether node-local shared build caching is enabled.
+func (c *OSBuildsConfig) GetSharedCacheEnabled() bool {
+	return c != nil && c.SharedCache != nil && c.SharedCache.Enabled
+}
+
+// GetDefaultBuilderCachePolicy returns the default builder cache policy ("validate" or "reuse").
+func (c *OSBuildsConfig) GetDefaultBuilderCachePolicy() string {
+	if c != nil && c.DefaultBuilderCachePolicy != "" {
+		return c.DefaultBuilderCachePolicy
+	}
+	return DefaultBuilderCachePolicyDefault
 }
 
 // Condition types for OperatorConfig

@@ -1853,7 +1853,9 @@ func (r *ImageBuildReconciler) resolveBuildConfig(ctx context.Context) *tasks.Bu
 		bc.RuntimeClassName = operatorConfig.Spec.OSBuilds.RuntimeClassName
 		bc.BuildTimeoutMinutes = operatorConfig.Spec.OSBuilds.GetBuildTimeoutMinutes()
 		bc.FlashTimeoutMinutes = operatorConfig.Spec.OSBuilds.GetFlashTimeoutMinutes()
+		bc.UsePVCScratchVolumes = operatorConfig.Spec.OSBuilds.GetUsePVCScratchVolumes()
 		controllerutils.ApplyTrustedCABundleFromOSBuilds(bc, operatorConfig.Spec.OSBuilds)
+		controllerutils.ApplySharedCacheConfig(bc, operatorConfig.Spec.OSBuilds)
 	}
 
 	controllerutils.ApplyOCIVolumesConfig(bc, &operatorConfig.Spec)

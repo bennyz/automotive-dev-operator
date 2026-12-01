@@ -42,6 +42,64 @@ builder_local_digest() {
   printf '%s' "$digest"
 }
 
+builder_node_cache_dir() {
+  local ref="$1" digest hex
+  [ "${SHARED_CACHE_ACTIVE:-false}" = "true" ] || return 1
+  [ -n "${SHARED_BUILDERS_CACHE:-}" ] || return 1
+  [[ "$ref" == *@sha256:* ]] || return 1
+  digest="${ref##*@}"
+  hex="${digest#sha256:}"
+  [[ "$hex" =~ ^[a-f0-9]{64}$ ]] || return 1
+  printf '%s/%s' "$SHARED_BUILDERS_CACHE" "$hex"
+}
+
+save_builder_to_node_cache() {
+  local ref="$1" local_image="$2" cache_dir tmp_dir
+  cache_dir=$(builder_node_cache_dir "$ref") || return 0
+  [ ! -f "$cache_dir/manifest.json" ] || return 0
+  mkdir -p "$SHARED_BUILDERS_CACHE" 2>/dev/null || return 0
+  tmp_dir=$(mktemp -d "${SHARED_BUILDERS_CACHE}/.tmp-XXXXXX" 2>/dev/null) || return 0
+  if skopeo copy --dest-decompress "containers-storage:$local_image" "dir:$tmp_dir" >/dev/null 2>&1; then
+    touch "$tmp_dir/.last-used" 2>/dev/null || true
+    if ! mv -T "$tmp_dir" "$cache_dir" 2>/dev/null; then
+      rm -rf "$tmp_dir"
+    fi
+    # Keep at most 4 most recently used builder images per architecture.
+    python3 - "$SHARED_BUILDERS_CACHE" 4 <<'PYEOF' 2>/dev/null || true
+import os, shutil, sys
+root, keep = sys.argv[1], int(sys.argv[2])
+entries = []
+for name in os.listdir(root):
+    if name.startswith("."):
+        continue
+    path = os.path.join(root, name)
+    if not os.path.isdir(path):
+        continue
+    marker = os.path.join(path, ".last-used")
+    mtime = os.path.getmtime(marker) if os.path.exists(marker) else os.path.getmtime(path)
+    entries.append((mtime, path))
+entries.sort(reverse=True)
+for _, path in entries[keep:]:
+    shutil.rmtree(path, ignore_errors=True)
+PYEOF
+  else
+    rm -rf "$tmp_dir"
+  fi
+}
+
+load_builder_from_node_cache() {
+  local ref="$1" local_image="$2" cache_dir
+  cache_dir=$(builder_node_cache_dir "$ref") || return 1
+  [ -f "$cache_dir/manifest.json" ] || return 1
+  echo "Loading builder image from node cache: $ref"
+  if skopeo copy "dir:$cache_dir" "containers-storage:$local_image"; then
+    touch "$cache_dir/.last-used" 2>/dev/null || true
+    return 0
+  fi
+  echo "WARNING: failed to load builder from node cache; falling back to registry: $ref" >&2
+  return 1
+}
+
 # Prepares and pins BUILDER_IMAGE in the registry; callers pull it when needed.
 # Compare local digests separately: registry copies may convert manifest formats.
 refresh_builder_image() {
@@ -50,6 +108,8 @@ refresh_builder_image() {
   local cached_digest="" old_local_digest="" new_local_digest pinned_ref digest_file
   local cache_policy="${BUILDER_CACHE_POLICY:-validate}"
   local -a freshness_args=(--if-needed)
+  # shellcheck disable=SC2034
+  BUILDER_LOCAL_READY=false
 
   case "$cache_policy" in
     validate|reuse) ;;
@@ -69,8 +129,11 @@ refresh_builder_image() {
       cached_digest=""
       freshness_args=()
     elif [ "$cache_policy" != reuse ]; then
-      if skopeo copy "${SKOPEO_COPY_TLS_ARGS[@]}" --authfile="$auth_file" \
+      if load_builder_from_node_cache "$pinned_ref" "$local_image"; then
+        old_local_digest=$(builder_local_digest "$local_image") || return 1
+      elif skopeo copy "${SKOPEO_COPY_TLS_ARGS[@]}" --authfile="$auth_file" \
         "docker://$pinned_ref" "containers-storage:$local_image"; then
+        save_builder_to_node_cache "$pinned_ref" "$local_image"
         old_local_digest=$(builder_local_digest "$local_image") || return 1
       else
         echo "WARNING: cached builder is unavailable; rebuilding: $pinned_ref" >&2
@@ -98,6 +161,9 @@ refresh_builder_image() {
   if [ -n "$cached_digest" ] && [ "$old_local_digest" = "$new_local_digest" ]; then
     echo "Builder is up to date"
     BUILDER_IMAGE=$(builder_digest_ref "$target" "$cached_digest") || return 1
+    # The pinned registry digest was already loaded into local storage and did not change.
+    # shellcheck disable=SC2034
+    BUILDER_LOCAL_READY=true
     return 0
   fi
 

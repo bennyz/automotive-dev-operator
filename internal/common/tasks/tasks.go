@@ -35,6 +35,10 @@ type BuildConfig struct {
 	TaskBundleRef               string // OCI bundle ref when TaskResolver is TaskResolverBundle
 	UseOCIVolumes               bool
 	OrasImage                   string
+	SharedCacheEnabled          bool
+	SharedCacheHostPath         string
+	SharedCacheMaxSize          string
+	SharedCacheDiskMaxSize      string
 }
 
 const (
@@ -249,6 +253,10 @@ const (
 	OCIRepoMountPath = "/extra-repos/oci-repo"
 	// PipelineTaskBuildImage is the pipeline task name for the build step.
 	PipelineTaskBuildImage = "build-image"
+
+	volumeNameSharedCache = "shared-cache"
+	// SharedCacheMountPath is the container mount path for the optional node-local shared build cache.
+	SharedCacheMountPath = "/var/cache/ado"
 )
 
 // DefaultTrustedCABundleConfigMap is the default ConfigMap name for trusted CA bundles.
@@ -531,13 +539,14 @@ func GeneratePushArtifactRegistryTask(namespace string, buildConfig *BuildConfig
 	}
 
 	applyOCIVolumeMounts(task, buildConfig)
+	applySharedCacheVolume(task, buildConfig, "push-artifact", false)
 
 	return task
 }
 
 // GeneratePushArtifactS3Task creates a Tekton Task for pushing artifacts to S3-compatible storage
 func GeneratePushArtifactS3Task(namespace string, buildConfig *BuildConfig) *tektonv1.Task {
-	return &tektonv1.Task{
+	task := &tektonv1.Task{
 		TypeMeta: metav1.TypeMeta{
 			APIVersion: "tekton.dev/v1",
 			Kind:       "Task",
@@ -668,6 +677,10 @@ func GeneratePushArtifactS3Task(namespace string, buildConfig *BuildConfig) *tek
 			},
 		},
 	}
+
+	applySharedCacheVolume(task, buildConfig, "push-to-s3", false)
+
+	return task
 }
 
 // GenerateBuildAutomotiveImageTask creates a Tekton Task for building automotive images
@@ -969,9 +982,11 @@ func GenerateBuildAutomotiveImageTask(namespace string, buildConfig *BuildConfig
 							Add: []corev1.Capability{},
 						},
 					},
-					Script:  BuildImageScript,
+					Script:  BuildImageTaskScript,
 					EnvFrom: buildEnvFrom(envSecretRef),
 					Env: []corev1.EnvVar{
+						{Name: "WORKSPACE_PATH", Value: "$(workspaces.shared-workspace.path)"},
+						{Name: "MANIFEST_CONFIG_PATH", Value: "$(workspaces.manifest-config-workspace.path)"},
 						taskParamEnvVar("TARGET_ARCH", "target-architecture"),
 						taskParamEnvVar("DISTRO", "distro"),
 						taskParamEnvVar("TARGET", "target"),
@@ -1108,6 +1123,18 @@ func GenerateBuildAutomotiveImageTask(namespace string, buildConfig *BuildConfig
 	}
 
 	if buildConfig != nil && buildConfig.UseMemoryVolumes {
+		if buildConfig.MemoryVolumeSize != "" {
+			for i := range task.Spec.Steps {
+				if task.Spec.Steps[i].Name == PipelineTaskBuildImage {
+					task.Spec.Steps[i].Env = append(task.Spec.Steps[i].Env, corev1.EnvVar{
+						Name:  "VAR_TMP_SIZE",
+						Value: buildConfig.MemoryVolumeSize,
+					})
+					break
+				}
+			}
+		}
+
 		for i := range task.Spec.Volumes {
 			vol := &task.Spec.Volumes[i]
 
@@ -1167,8 +1194,68 @@ func GenerateBuildAutomotiveImageTask(namespace string, buildConfig *BuildConfig
 	}
 
 	applyOCIVolumeMounts(task, buildConfig)
+	applySharedCacheVolume(task, buildConfig, PipelineTaskBuildImage, true)
 
 	return task
+}
+
+// applySharedCacheVolume conditionally mounts the node-local hostPath build cache into a task step.
+func applySharedCacheVolume(task *tektonv1.Task, buildConfig *BuildConfig, stepName string, includeSizeEnvs bool) {
+	if buildConfig == nil || !buildConfig.SharedCacheEnabled {
+		return
+	}
+
+	hostPath := buildConfig.SharedCacheHostPath
+	if hostPath == "" {
+		hostPath = automotivev1alpha1.DefaultSharedCacheHostPath
+	}
+	hostPathType := corev1.HostPathDirectoryOrCreate
+	task.Spec.Volumes = append(task.Spec.Volumes, corev1.Volume{
+		Name: volumeNameSharedCache,
+		VolumeSource: corev1.VolumeSource{
+			HostPath: &corev1.HostPathVolumeSource{
+				Path: hostPath,
+				Type: &hostPathType,
+			},
+		},
+	})
+
+	for i := range task.Spec.Steps {
+		if task.Spec.Steps[i].Name != stepName {
+			continue
+		}
+		task.Spec.Steps[i].VolumeMounts = append(task.Spec.Steps[i].VolumeMounts, corev1.VolumeMount{
+			Name:      volumeNameSharedCache,
+			MountPath: SharedCacheMountPath,
+		})
+		task.Spec.Steps[i].Env = append(task.Spec.Steps[i].Env, corev1.EnvVar{
+			Name:  "SHARED_CACHE_PATH",
+			Value: SharedCacheMountPath,
+		})
+		// Mounting a hostPath places OpenShift pods in privileged SCC without fsGroup,
+		// so non-root helper images (like yq) need root to read artifacts created by build-image.
+		if task.Spec.Steps[i].SecurityContext == nil {
+			task.Spec.Steps[i].SecurityContext = &corev1.SecurityContext{
+				RunAsUser:  new(int64(0)),
+				RunAsGroup: new(int64(0)),
+			}
+		}
+		if includeSizeEnvs {
+			maxSize := buildConfig.SharedCacheMaxSize
+			if maxSize == "" {
+				maxSize = automotivev1alpha1.DefaultSharedCacheMaxSize
+			}
+			diskMaxSize := buildConfig.SharedCacheDiskMaxSize
+			if diskMaxSize == "" {
+				diskMaxSize = automotivev1alpha1.DefaultSharedCacheDiskMaxSize
+			}
+			task.Spec.Steps[i].Env = append(task.Spec.Steps[i].Env,
+				corev1.EnvVar{Name: "SHARED_CACHE_MAX_SIZE", Value: maxSize},
+				corev1.EnvVar{Name: "SHARED_CACHE_DISK_MAX_SIZE", Value: diskMaxSize},
+			)
+		}
+		break
+	}
 }
 
 // applyOCIVolumeMounts conditionally adds OCI volume mounts to task steps when

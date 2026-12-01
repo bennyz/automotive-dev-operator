@@ -672,6 +672,15 @@ spec:
                       Set to "0" to disable expiry by default.
                       Default: "24h"
                     type: string
+                  defaultBuilderCachePolicy:
+                    description: |-
+                      DefaultBuilderCachePolicy sets the default freshness policy for cached bootc helper builder images
+                      when an ImageBuild does not specify spec.aib.builderCachePolicy.
+                      Valid values: "validate" (default), "reuse".
+                    enum:
+                    - validate
+                    - reuse
+                    type: string
                   enabled:
                     default: true
                     description: Enabled determines if Tekton tasks for OS builds
@@ -733,6 +742,34 @@ spec:
                       RuntimeClassName specifies the runtime class to use for the build pod
                       More info: https://kubernetes.io/docs/concepts/containers/runtime-class/
                     type: string
+                  sharedCache:
+                    description: |-
+                      SharedCache configures a node-local hostPath cache shared across build pods on the same node
+                      (osbuild checkpoints, RPM source blobs, DNF metadata, builder images, disk image cache, and CLI tools).
+                      Automatically disabled for SecureBuild, Reproducible, RestoreSourcesRef, and per-build BuildCachePVC builds.
+                    properties:
+                      diskCacheMaxSize:
+                        description: |-
+                          DiskCacheMaxSize sets the content-addressed bootc disk artifact cache size limit per architecture.
+                          Set to "0" to disable disk artifact caching while keeping osbuild/DNF/builder/tool caches enabled.
+                          Default: "10GB"
+                        type: string
+                      enabled:
+                        description: Enabled mounts a node-local hostPath cache into
+                          build and artifact push tasks.
+                        type: boolean
+                      hostPath:
+                        description: |-
+                          HostPath is the absolute path on the node where shared cache data is stored.
+                          Default: "/var/cache/automotive-dev-operator"
+                        pattern: ^/[a-zA-Z0-9._/-]+$
+                        type: string
+                      maxSize:
+                        description: |-
+                          MaxSize sets the osbuild object store cache size limit per architecture (e.g., "20GB", "50GiB", "unlimited").
+                          Default: "20GB"
+                        type: string
+                    type: object
                   storageClass:
                     description: |-
                       StorageClass specifies the storage class for build PVCs

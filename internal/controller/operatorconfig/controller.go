@@ -618,6 +618,7 @@ func (r *OperatorConfigReconciler) deployOSBuilds(
 		}
 
 		controllerutils.ApplyOCIVolumesConfig(buildConfig, &config.Spec)
+		controllerutils.ApplySharedCacheConfig(buildConfig, config.Spec.OSBuilds)
 	}
 
 	// Create target defaults ConfigMap (architecture, partition rules, etc.)
