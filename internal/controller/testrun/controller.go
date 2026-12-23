@@ -115,7 +115,7 @@ func (r *Reconciler) finish(ctx context.Context, run *automotivev1alpha1.TestRun
 
 // releaseLease releases the lease a finished run created, if it should.
 func (r *Reconciler) releaseLease(ctx context.Context, run *automotivev1alpha1.TestRun) error {
-	if !mustRelease(run) {
+	if !run.MustReleaseLease() {
 		return nil
 	}
 	lease := run.Status.Lease

@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
@@ -20,6 +19,7 @@ import (
 	"github.com/centos-automotive-suite/automotive-dev-operator/cmd/caib/registryauth"
 	buildapiclient "github.com/centos-automotive-suite/automotive-dev-operator/internal/buildapi/client"
 	buildcontract "github.com/centos-automotive-suite/automotive-dev-operator/internal/buildcontract"
+	"github.com/centos-automotive-suite/automotive-dev-operator/internal/common/jumpstarter"
 	"github.com/centos-automotive-suite/automotive-dev-operator/internal/common/oci"
 	"github.com/centos-automotive-suite/automotive-dev-operator/internal/common/registryutil"
 	"github.com/spf13/cobra"
@@ -286,32 +286,6 @@ func isCatalogName(ref string) bool {
 	return !strings.Contains(ref, "/")
 }
 
-// parseLeaseDuration converts HH:MM:SS format to time.Duration.
-func parseLeaseDuration(duration string) (time.Duration, error) {
-	parts := strings.Split(duration, ":")
-	if len(parts) != 3 {
-		return 0, fmt.Errorf("invalid lease duration %q: expected HH:MM:SS", duration)
-	}
-
-	hours, err := strconv.Atoi(parts[0])
-	if err != nil {
-		return 0, fmt.Errorf("invalid lease duration hours %q", parts[0])
-	}
-	mins, err := strconv.Atoi(parts[1])
-	if err != nil {
-		return 0, fmt.Errorf("invalid lease duration minutes %q", parts[1])
-	}
-	secs, err := strconv.Atoi(parts[2])
-	if err != nil {
-		return 0, fmt.Errorf("invalid lease duration seconds %q", parts[2])
-	}
-	if hours < 0 || hours > 8760 || mins < 0 || mins >= 60 || secs < 0 || secs >= 60 {
-		return 0, fmt.Errorf("invalid lease duration values %q", duration)
-	}
-
-	return time.Duration(hours)*time.Hour + time.Duration(mins)*time.Minute + time.Duration(secs)*time.Second, nil
-}
-
 // waitForFlashCompletion waits for a flash job to complete, optionally streaming logs.
 func (h *Handler) waitForFlashCompletion(ctx context.Context, _ *buildapiclient.Client, name string) (*buildcontract.FlashResponse, error) {
 	clilog.Infoln("Waiting for flash to complete...")
@@ -321,7 +295,7 @@ func (h *Handler) waitForFlashCompletion(ctx context.Context, _ *buildapiclient.
 		// Using an existing lease; use a generous default timeout
 		timeoutDuration = 4*time.Hour + 10*time.Minute
 	} else {
-		leaseDuration, err := parseLeaseDuration(h.opts.Flash.LeaseDuration)
+		leaseDuration, err := jumpstarter.ParseLeaseDuration(h.opts.Flash.LeaseDuration)
 		if err != nil {
 			return nil, fmt.Errorf("invalid lease duration: %w", err)
 		}

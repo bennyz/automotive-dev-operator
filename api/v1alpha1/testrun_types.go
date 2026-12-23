@@ -54,6 +54,9 @@ const (
 	ReleaseLeaseNever LeaseReleasePolicy = "Never"
 )
 
+// DefaultTestRunTimeoutMinutes is the default of TestRunSpec.TimeoutMinutes.
+const DefaultTestRunTimeoutMinutes int32 = 60
+
 // TestRunSpec describes one test of one image on one board.
 // +kubebuilder:validation:XValidation:rule="self == oldSelf",message="a TestRun's spec is immutable"
 // +kubebuilder:validation:XValidation:rule="has(self.target) || has(self.jumpstarter.exporterSelector)",message="target or jumpstarter.exporterSelector is required"
@@ -237,6 +240,32 @@ type TestRun struct {
 
 	Spec   TestRunSpec   `json:"spec"`
 	Status TestRunStatus `json:"status,omitempty"`
+}
+
+// MustReleaseLease reports whether a finished run has a lease to release, or a
+// release to see through. Until then its Jumpstarter client Secret is in use.
+func (r *TestRun) MustReleaseLease() bool {
+	lease := r.Status.Lease
+	if lease == nil {
+		return false
+	}
+	switch lease.State {
+	case TestRunLeaseReleasing:
+		return true
+	case TestRunLeaseReleased, TestRunLeaseReleaseFailed:
+		return false
+	}
+	if r.Status.Phase == TestRunCancelled || r.Status.Exporter == "" {
+		return true
+	}
+	switch r.Spec.ReleaseLease {
+	case ReleaseLeaseNever:
+		return false
+	case ReleaseLeaseOnSuccess:
+		return r.Status.Phase != TestRunFailed
+	default:
+		return true
+	}
 }
 
 // +kubebuilder:object:root=true

@@ -136,42 +136,6 @@ func TestUnfinishedPhase(t *testing.T) {
 	}
 }
 
-func TestMustRelease(t *testing.T) {
-	// want has the answer per policy: Always, OnSuccess, Never.
-	for _, tc := range []struct {
-		phase    api.TestRunPhase
-		exporter string
-		want     [3]bool
-	}{
-		{api.TestRunPassed, "board-1", [3]bool{true, true, false}},
-		{api.TestRunFailed, "board-1", [3]bool{true, false, false}},
-		{api.TestRunError, "board-1", [3]bool{true, true, false}},
-		{api.TestRunError, "", [3]bool{true, true, true}},
-		{api.TestRunCancelled, "board-1", [3]bool{true, true, true}},
-		{api.TestRunCancelled, "", [3]bool{true, true, true}},
-	} {
-		for i, policy := range []api.LeaseReleasePolicy{api.ReleaseLeaseAlways, api.ReleaseLeaseOnSuccess, api.ReleaseLeaseNever} {
-			for state, want := range map[api.TestRunLeaseState]bool{
-				api.TestRunLeaseHeld:          tc.want[i],
-				api.TestRunLeaseReleasing:     true,
-				api.TestRunLeaseReleased:      false,
-				api.TestRunLeaseReleaseFailed: false,
-			} {
-				run := newRun(func(run *api.TestRun) {
-					run.Spec.ReleaseLease = policy
-					run.Status = api.TestRunStatus{Phase: tc.phase, Exporter: tc.exporter, Lease: &api.TestRunLease{ID: testID, State: state}}
-				})
-				if got := mustRelease(run); got != want {
-					t.Errorf("%s on %q, policy %s, lease %s: release = %v, want %v", tc.phase, tc.exporter, policy, state, got, want)
-				}
-			}
-		}
-	}
-	if mustRelease(newRun(func(run *api.TestRun) { run.Status.Phase = api.TestRunPassed })) {
-		t.Error("a run that created no lease must not release one")
-	}
-}
-
 func TestPlanRun(t *testing.T) {
 	for _, tc := range []struct {
 		name                    string

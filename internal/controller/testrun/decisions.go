@@ -31,10 +31,7 @@ func runID(run *automotivev1alpha1.TestRun) string {
 // means that the run cannot start.
 func planRun(run *automotivev1alpha1.TestRun, config *automotivev1alpha1.OperatorConfig) (tasks.TestRunPlan, error) {
 	flash := run.Spec.Jumpstarter
-	var mapping automotivev1alpha1.JumpstarterTargetMapping
-	if config.Spec.Jumpstarter != nil {
-		mapping = config.Spec.Jumpstarter.TargetMappings[run.Spec.Target]
-	}
+	mapping := config.Spec.Jumpstarter.TargetMapping(run.Spec.Target)
 	selector := cmp.Or(flash.ExporterSelector, mapping.Selector)
 	if selector == "" && flash.LeaseName == "" {
 		return tasks.TestRunPlan{}, fmt.Errorf("the OperatorConfig's jumpstarter.targetMappings has no selector for target %q; "+
@@ -127,32 +124,6 @@ func verdict(tr *tektonv1.TaskRun) (automotivev1alpha1.TestRunPhase, string) {
 		return automotivev1alpha1.TestRunCancelled, "the run was cancelled"
 	default:
 		return automotivev1alpha1.TestRunError, terminal.Bound(tr.Status.GetCondition(apis.ConditionSucceeded).GetMessage(), 1024)
-	}
-}
-
-// mustRelease reports whether a finished run has a lease to release, or a
-// release to see through.
-func mustRelease(run *automotivev1alpha1.TestRun) bool {
-	lease := run.Status.Lease
-	if lease == nil {
-		return false
-	}
-	switch lease.State {
-	case automotivev1alpha1.TestRunLeaseReleasing:
-		return true
-	case automotivev1alpha1.TestRunLeaseReleased, automotivev1alpha1.TestRunLeaseReleaseFailed:
-		return false
-	}
-	if run.Status.Phase == automotivev1alpha1.TestRunCancelled || run.Status.Exporter == "" {
-		return true
-	}
-	switch run.Spec.ReleaseLease {
-	case automotivev1alpha1.ReleaseLeaseNever:
-		return false
-	case automotivev1alpha1.ReleaseLeaseOnSuccess:
-		return run.Status.Phase != automotivev1alpha1.TestRunFailed
-	default:
-		return true
 	}
 }
 

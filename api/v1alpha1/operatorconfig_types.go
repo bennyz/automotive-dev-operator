@@ -342,6 +342,14 @@ func (c *JumpstarterConfig) GetJumpstarterImage() string {
 	return DefaultJumpstarterImage
 }
 
+// TargetMapping returns the target's mapping, empty for a target that has none.
+func (c *JumpstarterConfig) TargetMapping(target string) JumpstarterTargetMapping {
+	if c == nil {
+		return JumpstarterTargetMapping{}
+	}
+	return c.TargetMappings[target]
+}
+
 // GetDefaultLeaseDuration returns the default flash lease duration, falling back to the constant default
 func (c *JumpstarterConfig) GetDefaultLeaseDuration() string {
 	if c != nil && c.DefaultLeaseDuration != "" {
