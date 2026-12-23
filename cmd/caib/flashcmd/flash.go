@@ -168,7 +168,7 @@ func (h *Handler) RunFlash(cmd *cobra.Command, args []string) {
 	req.Callback = callback
 
 	imageRef := arg
-	if isCatalogName(arg) {
+	if caibcommon.IsCatalogName(arg) {
 		req.CatalogImage = arg
 		img, getErr := api.GetCatalogImage(ctx, arg)
 		if getErr != nil {
@@ -276,14 +276,6 @@ func (h *Handler) finishFlash(resp *buildcontract.FlashResponse, operationErr er
 	if operationErr != nil {
 		h.handleError(operationErr)
 	}
-}
-
-// isCatalogName reports whether ref is a CatalogImage name rather than an OCI
-// image reference. Kubernetes object names are RFC 1123 labels and cannot
-// contain "/", while registry refs always include at least one "/" (e.g.
-// quay.io/org/image:tag or localhost/image@sha256:...).
-func isCatalogName(ref string) bool {
-	return !strings.Contains(ref, "/")
 }
 
 // waitForFlashCompletion waits for a flash job to complete, optionally streaming logs.
