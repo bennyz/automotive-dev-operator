@@ -409,6 +409,7 @@ func TestGenerateTestRunTaskRunSpec(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			spec := GenerateTestRunTaskRunSpec(tc.plan, &BuildConfig{FlashTimeoutMinutes: 120})
+			expectNoAPIToken(t, spec)
 			var steps, workspaces []string
 			volumes := map[string]bool{}
 			for _, volume := range spec.TaskSpec.Volumes {
@@ -451,6 +452,27 @@ func TestGenerateTestRunTaskRunSpec(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestGenerateTestRunReleaseSpec(t *testing.T) {
+	plan := TestRunPlan{Spec: api.TestRunSpec{Jumpstarter: api.FlashSpec{ClientConfigSecretRef: "client"}}, LeaseID: "lease-1", RunnerImage: "runner"}
+	spec := GenerateTestRunReleaseSpec(plan)
+	expectNoAPIToken(t, spec)
+	if got := decodeTestRunConfig(t, spec.TaskSpec.Steps[0]).LeaseID; got != "lease-1" {
+		t.Errorf("releases lease %q", got)
+	}
+	if len(spec.Workspaces) != 1 || spec.Workspaces[0].Secret.SecretName != "client" {
+		t.Errorf("workspaces = %+v", spec.Workspaces)
+	}
+}
+
+// A suite is the requester's code, and nothing in a TestRun's pods calls the
+// Kubernetes API.
+func expectNoAPIToken(t *testing.T, spec tektonv1.TaskRunSpec) {
+	t.Helper()
+	if spec.PodTemplate == nil || spec.PodTemplate.AutomountServiceAccountToken == nil || *spec.PodTemplate.AutomountServiceAccountToken {
+		t.Error("the pod mounts a Kubernetes API token")
 	}
 }
 

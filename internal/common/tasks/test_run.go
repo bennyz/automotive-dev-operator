@@ -9,6 +9,7 @@ import (
 	"time"
 
 	api "github.com/centos-automotive-suite/automotive-dev-operator/api/v1alpha1"
+	"github.com/tektoncd/pipeline/pkg/apis/pipeline/pod"
 	tektonv1 "github.com/tektoncd/pipeline/pkg/apis/pipeline/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -175,6 +176,7 @@ func GenerateTestRunTaskRunSpec(plan TestRunPlan, buildConfig *BuildConfig) tekt
 
 	return tektonv1.TaskRunSpec{
 		ServiceAccountName: api.BuildServiceAccountName,
+		PodTemplate:        testRunPodTemplate(),
 		TaskSpec:           &task,
 		Timeout:            &metav1.Duration{Duration: timeout},
 		Workspaces:         workspaces,
@@ -194,6 +196,7 @@ func GenerateTestRunTaskRunSpec(plan TestRunPlan, buildConfig *BuildConfig) tekt
 func GenerateTestRunReleaseSpec(plan TestRunPlan) tektonv1.TaskRunSpec {
 	return tektonv1.TaskRunSpec{
 		ServiceAccountName: api.BuildServiceAccountName,
+		PodTemplate:        testRunPodTemplate(),
 		TaskSpec: &tektonv1.TaskSpec{
 			Workspaces: []tektonv1.WorkspaceDeclaration{{Name: "jumpstarter-client", MountPath: "/workspace/jumpstarter-client"}},
 			Steps:      []tektonv1.Step{plan.step("release")},
@@ -202,6 +205,13 @@ func GenerateTestRunReleaseSpec(plan TestRunPlan) tektonv1.TaskRunSpec {
 		Timeout:    &metav1.Duration{Duration: 10 * time.Minute},
 		Workspaces: []tektonv1.WorkspaceBinding{secretWorkspace("jumpstarter-client", plan.Spec.Jumpstarter.ClientConfigSecretRef)},
 	}
+}
+
+// testRunPodTemplate keeps the Kubernetes API token out of the pod. The
+// controller follows a run by its steps, so flash_image.sh's progress updates,
+// which need the token, are not missed.
+func testRunPodTemplate() *pod.Template {
+	return &pod.Template{AutomountServiceAccountToken: new(false)}
 }
 
 func testRunCloneStep(git *api.TestSuiteGit, buildConfig *BuildConfig) tektonv1.Step {
