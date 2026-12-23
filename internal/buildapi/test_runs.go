@@ -349,6 +349,12 @@ func submitTestRun(ctx context.Context, k8sClient client.Client, run *api.TestRu
 }
 
 func testRunResponse(run *api.TestRun) buildcontract.TestRun {
+	lease := run.Status.Lease
+	if run.Status.Phase.Finished() && run.MustReleaseLease() {
+		// The controller records the verdict first. Do not call the board kept
+		// in the meantime.
+		lease = &api.TestRunLease{ID: lease.ID, State: api.TestRunLeaseReleasing}
+	}
 	timestamp := func(t *metav1.Time) string {
 		if t == nil {
 			return ""
@@ -366,7 +372,7 @@ func testRunResponse(run *api.TestRun) buildcontract.TestRun {
 		SkipFlash:      run.Spec.SkipFlash,
 		Suite:          run.Spec.Suite,
 		Exporter:       run.Status.Exporter,
-		Lease:          run.Status.Lease,
+		Lease:          lease,
 		SuiteCommit:    run.Status.SuiteCommit,
 		Measurements:   run.Status.Measurements,
 		TaskRunName:    run.Status.TaskRunName,
@@ -523,7 +529,10 @@ func (a *APIServer) streamTestRunLogs(c *gin.Context, name string) {
 			}
 		}
 	}
-	writeLogStreamFooter(c, hadStream)
+	// A stream that reached its time limit says nothing about the rest.
+	if ctx.Err() == nil {
+		writeLogStreamFooter(c, hadStream)
+	}
 }
 
 // startedTestRunPod returns the run's pod, nil if its steps have not started.

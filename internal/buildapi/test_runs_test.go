@@ -659,6 +659,69 @@ func TestStreamTestRunLogs(t *testing.T) {
 	}
 }
 
+// caib takes the end marker to mean that it has the whole log.
+func TestTestRunLogsCutOffHaveNoEndMarker(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cluster := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/log") {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(corev1.PodList{Items: []corev1.Pod{{
+				ObjectMeta: metav1.ObjectMeta{Name: "testrun-1-pod", Namespace: "test-ns"},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "step-suite"}}},
+				Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+			}}})
+			return
+		}
+		_, _ = fmt.Fprintln(w, "still running")
+		w.(http.Flusher).Flush()
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+		<-r.Context().Done()
+	}))
+	defer cluster.Close()
+	k8s := newFakeClient(storedTestRun("demo", "bob", func(r *api.TestRun) {
+		r.Status = api.TestRunStatus{Phase: api.TestRunRunning, TaskRunName: "testrun-1"}
+	}))
+	server := newTestRunServer(t, k8s, func(deps *apiDependencies) {
+		deps.getRESTConfigFromRequest = func(*gin.Context) (*rest.Config, error) { return &rest.Config{Host: cluster.URL}, nil }
+	})
+	router := gin.New()
+	server.registerTestRunRoutes(router.Group("/v1/tests"))
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/v1/tests/demo/logs?follow", nil).WithContext(ctx))
+	if body := response.Body.String(); !strings.Contains(body, "still running") || strings.Contains(body, buildcontract.LogStreamCompleted) {
+		t.Errorf("logs of a run that goes on:\n%s", body)
+	}
+}
+
+// The controller records a verdict before it starts the release.
+func TestTestRunResponseTellsWhetherTheBoardIsKept(t *testing.T) {
+	for _, tc := range []struct {
+		phase   api.TestRunPhase
+		release api.LeaseReleasePolicy
+		state   api.TestRunLeaseState
+		want    api.TestRunLeaseState
+	}{
+		{api.TestRunRunning, api.ReleaseLeaseAlways, api.TestRunLeaseHeld, api.TestRunLeaseHeld},
+		{api.TestRunPassed, api.ReleaseLeaseOnSuccess, api.TestRunLeaseHeld, api.TestRunLeaseReleasing},
+		{api.TestRunFailed, api.ReleaseLeaseOnSuccess, api.TestRunLeaseHeld, api.TestRunLeaseHeld},
+		{api.TestRunFailed, api.ReleaseLeaseAlways, api.TestRunLeaseHeld, api.TestRunLeaseReleasing},
+		{api.TestRunPassed, api.ReleaseLeaseAlways, api.TestRunLeaseReleased, api.TestRunLeaseReleased},
+		{api.TestRunPassed, api.ReleaseLeaseAlways, api.TestRunLeaseReleaseFailed, api.TestRunLeaseReleaseFailed},
+	} {
+		run := storedTestRun("demo", "bob", func(r *api.TestRun) {
+			r.Spec.ReleaseLease = tc.release
+			r.Status = api.TestRunStatus{Phase: tc.phase, Exporter: "board-7", Lease: &api.TestRunLease{ID: "lease-1", State: tc.state}}
+		})
+		if got := testRunResponse(run).Lease; got.State != tc.want || got.ID != "lease-1" {
+			t.Errorf("%s run, release %s, lease %s: reported %+v, want %s", tc.phase, tc.release, tc.state, got, tc.want)
+		}
+		if run.Status.Lease.State != tc.state {
+			t.Error("the response changed the run")
+		}
+	}
+}
+
 func TestTestRunRoutesNeedAuthentication(t *testing.T) {
 	t.Setenv("BUILD_API_NAMESPACE", "test-ns")
 	gin.SetMode(gin.TestMode)

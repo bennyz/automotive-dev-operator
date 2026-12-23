@@ -4,6 +4,9 @@ import (
 	automotivev1alpha1 "github.com/centos-automotive-suite/automotive-dev-operator/api/v1alpha1"
 )
 
+// LogStreamCompleted is the last line of a log stream that has everything.
+const LogStreamCompleted = "[Log streaming completed]"
+
 // TestRunRequest asks for an image to be tested on a board. Exactly one of
 // ImageRef, CatalogImage and Build names the image.
 type TestRunRequest struct {
