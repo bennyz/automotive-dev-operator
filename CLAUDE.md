@@ -42,7 +42,7 @@ go run ./cmd/build-api/ --kubeconfig-path ~/.kube/config  # Run API server local
 #   2. Show the cluster URL and user to the user
 #   3. Ask the user to confirm this is the correct cluster
 #   4. Only proceed with -y flag after user confirms
-./hack/deploy-catalog.sh -y --keep-config          # Full redeploy: uninstall, build, install
+./hack/deploy-catalog.sh -y --keep-config          # Full redeploy: build, uninstall, push, install
 ./hack/deploy-catalog.sh uninstall -y              # Uninstall the operator only
 ./hack/deploy-catalog.sh build                     # Build and push images only (no install, no confirmation needed)
 ```

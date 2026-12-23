@@ -27,7 +27,7 @@ show_help() {
 Usage: $0 [COMMAND]
 
 Commands:
-  (default)   Full redeploy: uninstall existing operator, build, and install
+  (default)   Full redeploy: build, uninstall existing operator, push, and install
   uninstall   Uninstall the operator only
   build       Build and push images only (no install)
   help        Show this help message
@@ -200,16 +200,32 @@ uninstall_operator() {
     echo ""
 }
 
+# Pushes an image built for every architecture in ARCHS_ARRAY. The multi-arch
+# manifest takes its images from the registry, so they are pushed first.
+push_image() {
+    local image=$1 arch
+    if [ ${#ARCHS_ARRAY[@]} -le 1 ]; then
+        ${CONTAINER_TOOL} push "$image" --tls-verify=false
+        return
+    fi
+
+    local arch_images=()
+    for arch in "${ARCHS_ARRAY[@]}"; do
+        ${CONTAINER_TOOL} push "${image}-${arch}" --tls-verify=false
+        arch_images+=("${image}-${arch}")
+    done
+    # Remove any existing manifest or image with this name
+    ${CONTAINER_TOOL} manifest rm "$image" 2>/dev/null || true
+    ${CONTAINER_TOOL} rmi "$image" 2>/dev/null || true
+    ${CONTAINER_TOOL} manifest create "$image" "${arch_images[@]}"
+    ${CONTAINER_TOOL} manifest push "$image" --tls-verify=false
+}
+
 # Handle uninstall command
 if [ "$COMMAND" = "uninstall" ]; then
     uninstall_operator
     echo "Done."
     exit 0
-fi
-
-# For redeploy, uninstall first
-if [ "$COMMAND" = "redeploy" ]; then
-    uninstall_operator
 fi
 
 echo "=========================================="
@@ -253,33 +269,17 @@ echo "Detecting cluster architectures..."
 CLUSTER_ARCHS=$(oc get nodes -o jsonpath='{.items[*].status.nodeInfo.architecture}' 2>/dev/null | tr ' ' '\n' | sort -u | tr '\n' ' ')
 echo "Found architectures: ${CLUSTER_ARCHS}"
 
-# Build multi-arch manifest if cluster has multiple architectures
+# Build for each architecture if the cluster has several
 read -ra ARCHS_ARRAY <<< "${CLUSTER_ARCHS}"
 if [ ${#ARCHS_ARRAY[@]} -gt 1 ]; then
     echo ""
     echo "Multi-arch cluster detected. Building for all architectures..."
 
-    # Build and push each architecture
     for arch in "${ARCHS_ARRAY[@]}"; do
         echo ""
         echo "Building for linux/${arch}..."
         ${CONTAINER_TOOL} buildx build -f Dockerfile --platform "linux/${arch}" --load -t "${OPERATOR_IMG}-${arch}" .
-        echo "Pushing ${OPERATOR_IMG}-${arch}..."
-        ${CONTAINER_TOOL} push "${OPERATOR_IMG}-${arch}" --tls-verify=false
     done
-
-    echo ""
-    echo "Creating multi-arch manifest..."
-    # Remove any existing manifest or image with this name
-    ${CONTAINER_TOOL} manifest rm "${OPERATOR_IMG}" 2>/dev/null || true
-    ${CONTAINER_TOOL} rmi "${OPERATOR_IMG}" 2>/dev/null || true
-
-    MANIFEST_ARGS=()
-    for arch in "${ARCHS_ARRAY[@]}"; do
-        MANIFEST_ARGS+=("${OPERATOR_IMG}-${arch}")
-    done
-    ${CONTAINER_TOOL} manifest create "${OPERATOR_IMG}" "${MANIFEST_ARGS[@]}"
-    ${CONTAINER_TOOL} manifest push "${OPERATOR_IMG}" --tls-verify=false
 else
     BUILD_PLATFORM="linux/${ARCHS_ARRAY[0]}"
     echo "Single architecture cluster. Building for: ${BUILD_PLATFORM}"
@@ -287,10 +287,6 @@ else
     echo ""
     echo "Building operator image..."
     make docker-build IMG=${OPERATOR_IMG} BUILD_PLATFORM=${BUILD_PLATFORM}
-
-    echo ""
-    echo "Pushing operator image..."
-    ${CONTAINER_TOOL} push ${OPERATOR_IMG} --tls-verify=false
 fi
 
 echo ""
@@ -311,10 +307,6 @@ rm -f bundle/manifests/automotive-dev-operator.clusterserviceversion.yaml.bak
 echo ""
 echo "Building bundle image..."
 make bundle-build BUNDLE_IMG=${BUNDLE_IMG}
-
-echo ""
-echo "Pushing bundle image to OpenShift registry..."
-${CONTAINER_TOOL} push ${BUNDLE_IMG} --tls-verify=false
 
 echo ""
 echo "Ensuring opm is available..."
@@ -353,28 +345,22 @@ if [ ${#ARCHS_ARRAY[@]} -gt 1 ]; then
         echo "Building catalog for linux/${arch}..."
         ${CONTAINER_TOOL} buildx build -f catalog.Dockerfile --platform "linux/${arch}" --load -t "${CATALOG_IMG}-${arch}" .
     done
-    echo "Creating multi-arch catalog manifest..."
-    ${CONTAINER_TOOL} manifest rm "${CATALOG_IMG}" 2>/dev/null || true
-    ${CONTAINER_TOOL} rmi "${CATALOG_IMG}" 2>/dev/null || true
-    CATALOG_MANIFEST_ARGS=()
-    for arch in "${ARCHS_ARRAY[@]}"; do
-        CATALOG_MANIFEST_ARGS+=("${CATALOG_IMG}-${arch}")
-    done
-    ${CONTAINER_TOOL} manifest create "${CATALOG_IMG}" "${CATALOG_MANIFEST_ARGS[@]}"
 else
     ${CONTAINER_TOOL} buildx build -f catalog.Dockerfile --platform linux/${ARCHS_ARRAY[0]} --load -t ${CATALOG_IMG} .
 fi
 
-echo ""
-echo "Pushing catalog image to OpenShift registry..."
-if [ ${#ARCHS_ARRAY[@]} -gt 1 ]; then
-    for arch in "${ARCHS_ARRAY[@]}"; do
-        ${CONTAINER_TOOL} push "${CATALOG_IMG}-${arch}" --tls-verify=false
-    done
-    ${CONTAINER_TOOL} manifest push "${CATALOG_IMG}" --tls-verify=false
-else
-    ${CONTAINER_TOOL} push ${CATALOG_IMG} --tls-verify=false
+# A failed build leaves the running operator in place. It has to go before the
+# push: its build pods take their scripts from the operator image's tag.
+if [ "$COMMAND" = "redeploy" ]; then
+    echo ""
+    uninstall_operator
 fi
+
+echo ""
+echo "Pushing operator, bundle and catalog images to OpenShift registry..."
+push_image "${OPERATOR_IMG}"
+${CONTAINER_TOOL} push "${BUNDLE_IMG}" --tls-verify=false
+push_image "${CATALOG_IMG}"
 
 echo ""
 echo "Updating CatalogSource manifest..."
@@ -432,35 +418,34 @@ if [ "$COMMAND" = "redeploy" ]; then
 
     echo ""
     echo "Waiting for CSV to be installed..."
-    for _ in {1..60}; do
+    # OLM fails the InstallPlan or the CSV when it gives up, the CSV after its
+    # deployments had 10 minutes. Until then the cluster may just be slow.
+    for _ in {1..180}; do
         CSV=$(oc get csv -n ${NAMESPACE} -o name 2>/dev/null | grep automotive-dev-operator || echo "")
+        PHASE=""
         if [ -n "$CSV" ]; then
             PHASE=$(oc get ${CSV} -n ${NAMESPACE} -o jsonpath='{.status.phase}' 2>/dev/null || echo "")
-            echo "  CSV phase: ${PHASE}"
-            if [ "$PHASE" = "Succeeded" ]; then
-                break
-            elif [ "$PHASE" = "Failed" ]; then
-                echo "ERROR: CSV installation failed!"
-                oc get ${CSV} -n ${NAMESPACE} -o jsonpath='{.status.message}'
-                echo ""
-                exit 1
-            fi
-        else
-            echo "  Waiting for CSV to be created..."
+        fi
+        # What the Subscription waits for or failed at, if anything
+        OLM_STATUS=$(oc get subscriptions.operators.coreos.com automotive-dev-operator -n ${NAMESPACE} \
+            -o jsonpath='{range .status.conditions[?(@.status=="True")]}{.type}: {.message} {end}' 2>/dev/null || echo "")
+        echo "  CSV phase: ${PHASE:-not created yet} ${OLM_STATUS}"
+        if [[ "$PHASE" == "Succeeded" || "$PHASE" == "Failed" || "$OLM_STATUS" == *"InstallPlanFailed:"* ]]; then
+            break
         fi
         sleep 5
     done
+    if [ "$PHASE" != "Succeeded" ]; then
+        echo "ERROR: OLM did not install the operator. ${OLM_STATUS}"
+        if [ -n "$CSV" ]; then
+            oc get ${CSV} -n ${NAMESPACE} -o jsonpath='CSV: {.status.message}{"\n"}'
+        fi
+        exit 1
+    fi
 
     echo ""
     echo "Waiting for operator and build controller deployments to be available..."
-    for _ in {1..30}; do
-        if oc get deployment ado-operator ado-build-controller -n ${NAMESPACE} &>/dev/null; then
-            oc wait --for=condition=Available deployment/ado-operator deployment/ado-build-controller -n ${NAMESPACE} --timeout=300s && break
-        fi
-        echo "  Deployment not yet created, checking pod status..."
-        oc get pods -n ${NAMESPACE} 2>/dev/null | grep -v "^NAME" || true
-        sleep 5
-    done
+    oc wait --for=condition=Available deployment/ado-operator deployment/ado-build-controller -n ${NAMESPACE} --timeout=300s
 
     echo ""
     echo "Force-updating CRDs to ensure schema is current..."
