@@ -42,6 +42,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -188,6 +189,8 @@ func (r *ImageBuildReconciler) buildLogger(imageBuild *automotivev1alpha1.ImageB
 type ImageBuildReconciler struct {
 	client.Client
 	APIReader client.Reader
+	// Clientset reads the log of a failed step, which Client can't.
+	Clientset kubernetes.Interface
 	Scheme    *runtime.Scheme
 	Log       logr.Logger
 	Recorder  events.EventRecorder
@@ -1485,8 +1488,10 @@ var pipelineTaskLabel = map[string]string{
 
 func (r *ImageBuildReconciler) pipelineRunFailureDetail(ctx context.Context, pipelineRun *tektonv1.PipelineRun) string {
 	for _, child := range pipelineRun.Status.ChildReferences {
+		// Read live: the cache may not show the TaskRuns of a finished run
+		// finished yet.
 		taskRun := &tektonv1.TaskRun{}
-		if err := r.Get(ctx, types.NamespacedName{
+		if err := r.APIReader.Get(ctx, types.NamespacedName{
 			Name:      child.Name,
 			Namespace: pipelineRun.Namespace,
 		}, taskRun); err != nil {
@@ -1497,7 +1502,7 @@ func (r *ImageBuildReconciler) pipelineRunFailureDetail(ctx context.Context, pip
 			if label == "" {
 				label = fmt.Sprintf("Task %q failed", child.PipelineTaskName)
 			}
-			return taskRunFailureMessage(taskRun, label)
+			return r.taskFailureMessage(ctx, taskRun, label)
 		}
 	}
 	return pipelineRunFailureMessage(pipelineRun)

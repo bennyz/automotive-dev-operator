@@ -358,7 +358,7 @@ func TestPipelineRunFailureDetail(t *testing.T) {
 			for _, obj := range tt.taskRuns {
 				builder = builder.WithRuntimeObjects(obj)
 			}
-			r := &ImageBuildReconciler{Client: builder.Build(), Scheme: scheme}
+			r := &ImageBuildReconciler{APIReader: builder.Build(), Scheme: scheme}
 
 			got := r.pipelineRunFailureDetail(context.Background(), tt.pipelineRun)
 			if got != tt.wantPrefix {
