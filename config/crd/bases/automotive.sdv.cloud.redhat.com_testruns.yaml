@@ -212,6 +212,10 @@ spec:
                   id:
                     description: ID is the lease's name in Jumpstarter.
                     type: string
+                  message:
+                    description: Message says why a release failed.
+                    maxLength: 1024
+                    type: string
                   state:
                     description: TestRunLeaseState is what became of a lease a TestRun
                       created.
@@ -245,7 +249,8 @@ spec:
                 - Pending
                 - WaitingForBoard
                 - Flashing
-                - Running
+                - Booting
+                - Testing
                 - Passed
                 - Failed
                 - Error
@@ -258,6 +263,31 @@ spec:
               startTime:
                 format: date-time
                 type: string
+              steps:
+                description: |-
+                  Steps are the steps that the run has reached, in order. A step that the run
+                  does not need, or did not get to, is left out.
+                items:
+                  description: TestRunStep is a step that a TestRun has reached.
+                  properties:
+                    completionTime:
+                      description: CompletionTime is unset while the step is running.
+                      format: date-time
+                      type: string
+                    name:
+                      description: |-
+                        Name is clone (fetching the suite), lease (waiting for a board), flash,
+                        boot or suite.
+                      type: string
+                    startTime:
+                      format: date-time
+                      type: string
+                  required:
+                  - name
+                  - startTime
+                  type: object
+                type: array
+                x-kubernetes-list-type: atomic
               suiteCommit:
                 description: SuiteCommit is the commit the suite's files came from.
                 type: string

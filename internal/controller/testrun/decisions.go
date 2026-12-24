@@ -3,7 +3,6 @@ package testrun
 import (
 	"cmp"
 	"fmt"
-	"slices"
 	"strconv"
 	"time"
 
@@ -66,8 +65,9 @@ func observe(run *automotivev1alpha1.TestRun, tr *tektonv1.TaskRun) automotivev1
 	if status.Lease == nil && run.Spec.Jumpstarter.LeaseName == "" {
 		status.Lease = &automotivev1alpha1.TestRunLease{ID: runID(run), State: automotivev1alpha1.TestRunLeaseHeld}
 	}
+	status.Steps = stepsReached(tr)
 	if !tr.IsDone() {
-		status.Phase = unfinishedPhase(tr.Status.Steps)
+		status.Phase, status.Message = progress(tr, status.Steps)
 		return status
 	}
 	status.Phase, status.Message = verdict(tr)
@@ -81,31 +81,66 @@ func observe(run *automotivev1alpha1.TestRun, tr *tektonv1.TaskRun) automotivev1
 	return status
 }
 
-// unfinishedPhase is the phase of a run whose TaskRun is not done. All steps of
-// a pod start together and wait for their turn, so the current step is the first
-// one that has not ended.
-func unfinishedPhase(steps []tektonv1.StepState) automotivev1alpha1.TestRunPhase {
-	for _, stage := range []struct {
-		step  string
-		phase automotivev1alpha1.TestRunPhase
-	}{
-		{tasks.TestRunStepClone, automotivev1alpha1.TestRunPending},
-		{tasks.TestRunStepLease, automotivev1alpha1.TestRunWaitingForBoard},
-		{tasks.TestRunStepFlash, automotivev1alpha1.TestRunFlashing},
-	} {
-		i := slices.IndexFunc(steps, func(step tektonv1.StepState) bool { return step.Name == stage.step })
-		if i < 0 || steps[i].Terminated != nil {
-			continue
+// stepsReached returns the steps that a run has reached. All steps of a pod
+// start together and wait for their turn, so a step begins when the one before
+// it ends. A step that fails is the last one that ran.
+func stepsReached(tr *tektonv1.TaskRun) []automotivev1alpha1.TestRunStep {
+	var steps []automotivev1alpha1.TestRunStep
+	for i, state := range tr.Status.Steps {
+		step := automotivev1alpha1.TestRunStep{Name: state.Name}
+		switch {
+		case state.Running != nil:
+			step.StartTime = state.Running.StartedAt
+		case state.Terminated != nil:
+			step.StartTime = state.Terminated.StartedAt
+			step.CompletionTime = state.Terminated.FinishedAt.DeepCopy()
+		default:
+			return steps
 		}
-		if steps[i].Running == nil {
-			return automotivev1alpha1.TestRunPending
+		if i > 0 {
+			step.StartTime = *steps[i-1].CompletionTime
+		} else if step.StartTime.Equal(&tr.CreationTimestamp) {
+			// This is how Tekton dates the steps of a pod that it ended before
+			// they started.
+			return nil
 		}
-		return stage.phase
+		steps = append(steps, step)
+		if state.Terminated == nil || state.Terminated.ExitCode != 0 {
+			return steps
+		}
 	}
+	return steps
+}
+
+// progress is the phase of a run whose TaskRun is not done, with a message if
+// the phase does not say it all.
+func progress(tr *tektonv1.TaskRun, steps []automotivev1alpha1.TestRunStep) (automotivev1alpha1.TestRunPhase, string) {
 	if len(steps) == 0 {
-		return automotivev1alpha1.TestRunPending
+		return automotivev1alpha1.TestRunPending, whyPending(tr)
 	}
-	return automotivev1alpha1.TestRunRunning
+	switch steps[len(steps)-1].Name {
+	case tasks.TestRunStepClone:
+		return automotivev1alpha1.TestRunPending, "fetching the suite"
+	case tasks.TestRunStepLease:
+		return automotivev1alpha1.TestRunWaitingForBoard, ""
+	case tasks.TestRunStepFlash:
+		return automotivev1alpha1.TestRunFlashing, ""
+	case tasks.TestRunStepBoot:
+		return automotivev1alpha1.TestRunBooting, ""
+	default:
+		return automotivev1alpha1.TestRunTesting, ""
+	}
+}
+
+// whyPending is what Tekton says about a pod that has not started.
+func whyPending(tr *tektonv1.TaskRun) string {
+	condition := tr.Status.GetCondition(apis.ConditionSucceeded)
+	switch tektonv1.TaskRunReason(condition.GetReason()) {
+	case "", tektonv1.TaskRunReasonStarted, tektonv1.TaskRunReasonRunning:
+		return ""
+	default:
+		return terminal.Bound(condition.GetMessage(), 1024)
+	}
 }
 
 // verdict judges a finished TaskRun. Only a step that says so blames the image:
@@ -127,14 +162,17 @@ func verdict(tr *tektonv1.TaskRun) (automotivev1alpha1.TestRunPhase, string) {
 	}
 }
 
-// releaseState is the state of a lease that the TaskRun releases.
-func releaseState(tr *tektonv1.TaskRun) automotivev1alpha1.TestRunLeaseState {
+// released returns the lease as the TaskRun that releases it has it.
+func released(lease automotivev1alpha1.TestRunLease, tr *tektonv1.TaskRun) automotivev1alpha1.TestRunLease {
 	switch {
 	case !tr.IsDone():
-		return automotivev1alpha1.TestRunLeaseReleasing
+		lease.State = automotivev1alpha1.TestRunLeaseReleasing
 	case tr.IsSuccessful():
-		return automotivev1alpha1.TestRunLeaseReleased
+		lease.State = automotivev1alpha1.TestRunLeaseReleased
 	default:
-		return automotivev1alpha1.TestRunLeaseReleaseFailed
+		lease.State = automotivev1alpha1.TestRunLeaseReleaseFailed
+		lease.Message = terminal.Bound(cmp.Or(terminal.TaskResult(tr, tasks.TestRunResultError),
+			tr.Status.GetCondition(apis.ConditionSucceeded).GetMessage()), 1024)
 	}
+	return lease
 }

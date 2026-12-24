@@ -33,7 +33,7 @@ func TestOpenAPIContract(t *testing.T) {
 		"FlashRequest": reflect.TypeFor[buildcontract.FlashRequest](), "FlashResponse": reflect.TypeFor[buildcontract.FlashResponse](), "FlashListItem": reflect.TypeFor[buildcontract.FlashListItem](),
 		"TestRunRequest": reflect.TypeFor[buildcontract.TestRunRequest](), "TestRun": reflect.TypeFor[buildcontract.TestRun](),
 		"TestSuite": reflect.TypeFor[api.TestSuite](), "TestSuiteGit": reflect.TypeFor[api.TestSuiteGit](),
-		"TestRunLease": reflect.TypeFor[api.TestRunLease](), "TestRunMeasurements": reflect.TypeFor[api.TestRunMeasurements](),
+		"TestRunLease": reflect.TypeFor[api.TestRunLease](), "TestRunStep": reflect.TypeFor[api.TestRunStep](), "TestRunMeasurements": reflect.TypeFor[api.TestRunMeasurements](),
 		"BuildCallback": reflect.TypeFor[buildcontract.BuildCallback](), "ArtifactStatus": reflect.TypeFor[buildcontract.ArtifactStatus](),
 		"FlashOutcomeStatus": reflect.TypeFor[buildcontract.FlashOutcomeStatus](), "NotificationStatus": reflect.TypeFor[buildcontract.NotificationStatus](),
 		"TerminalEvent": reflect.TypeFor[notifications.TerminalEvent](), "BuildTerminalEvent": reflect.TypeFor[notifications.BuildEvent](), "FlashTerminalEvent": reflect.TypeFor[notifications.FlashEvent](),

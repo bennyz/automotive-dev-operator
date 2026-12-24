@@ -87,7 +87,9 @@ func (h *Handler) newLogsCmd() *cobra.Command {
 		Short: "Print a test run's logs, following them until it has finished",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			run, err := h.watchUntilInterrupted(cmd.Context(), args[0], true)
+			ctx, stop := untilInterrupted(cmd.Context())
+			defer stop()
+			run, err := h.watchOrDetach(ctx, args[0], true)
 			if err != nil {
 				return err
 			}
@@ -158,7 +160,14 @@ func printTestRun(run *buildcontract.TestRun) error {
 		}
 	}
 	if lease := run.Lease; lease != nil {
-		rows = append(rows, [2]string{"Lease", fmt.Sprintf("%s (%s)", lease.ID, lease.State)})
+		state := string(lease.State)
+		if lease.Message != "" {
+			state += ": " + lease.Message
+		}
+		rows = append(rows, [2]string{"Lease", fmt.Sprintf("%s (%s)", lease.ID, state)})
+	}
+	for _, step := range run.Steps {
+		rows = append(rows, [2]string{"Step " + step.Name, stepTime(step)})
 	}
 	rows = append(rows, [2]string{"Created", run.CreatedAt}, [2]string{"Started", run.StartTime}, [2]string{"Completed", run.CompletionTime})
 

@@ -53,11 +53,12 @@ func (h *Handler) RunTest(cmd *cobra.Command, args []string) error {
 		})
 	}
 
-	name := run.Name
-	run, err = h.watchUntilInterrupted(cmd.Context(), name, h.opts.Output.FollowLogs)
-	if err != nil {
+	ctx, stop := untilInterrupted(cmd.Context())
+	defer stop()
+	if run, err = h.watchOrDetach(ctx, run.Name, h.opts.Output.FollowLogs); err != nil {
 		return err
 	}
+	run = h.awaitRelease(ctx, run)
 	if err := h.render(run, func() error {
 		printOutcome(run)
 		return nil
@@ -194,10 +195,12 @@ func (h *Handler) registryCredentials(ctx context.Context, req buildcontract.Tes
 	return registryauth.ResolveRegistryCredentials(registry, username, password, h.opts.Registry.AuthFile)
 }
 
-// watchUntilInterrupted watches a run. An interrupt stops the watching, not the run.
-func (h *Handler) watchUntilInterrupted(ctx context.Context, name string, followLogs bool) (*buildcontract.TestRun, error) {
-	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
-	defer stop()
+func untilInterrupted(ctx context.Context) (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+}
+
+// watchOrDetach watches a run. The end of ctx stops the watching, not the run.
+func (h *Handler) watchOrDetach(ctx context.Context, name string, followLogs bool) (*buildcontract.TestRun, error) {
 	run, err := h.watch(ctx, name, followLogs)
 	switch {
 	case err == nil:
@@ -210,7 +213,7 @@ func (h *Handler) watchUntilInterrupted(ctx context.Context, name string, follow
 	}
 }
 
-// printOutcome says what a finished run measured and whether its board is kept.
+// printOutcome says what a finished run measured and what became of its board.
 func printOutcome(run *buildcontract.TestRun) {
 	if run.Phase == api.TestRunPassed {
 		clilog.Infof("Test run %s passed\n", run.Name)
@@ -218,8 +221,26 @@ func printOutcome(run *buildcontract.TestRun) {
 	if run.Exporter != "" {
 		clilog.Infof("Board: %s, boot time: %s\n", run.Exporter, bootTime(run.Measurements))
 	}
-	if run.Lease != nil && run.Lease.State == api.TestRunLeaseHeld {
+	var times []string
+	for _, step := range run.Steps {
+		times = append(times, step.Name+" "+stepTime(step))
+	}
+	if len(times) > 0 {
+		clilog.Infof("Time per step: %s\n", strings.Join(times, ", "))
+	}
+	if run.Lease == nil {
+		return
+	}
+	switch run.Lease.State {
+	case api.TestRunLeaseHeld:
 		clilog.Infof("The board stays leased until the lease expires.\n  Connect: jmp shell --lease %s\n  Release: jmp delete leases %s\n", run.Lease.ID, run.Lease.ID)
+	case api.TestRunLeaseReleasing:
+		clilog.Infof("The board is still being released. Check it with: caib test-run show %s\n", run.Name)
+	case api.TestRunLeaseReleased:
+		clilog.Infof("The board was released.\n")
+	case api.TestRunLeaseReleaseFailed:
+		clilog.Warnf("the board stays leased until the lease expires: %s\n", run.Lease.Message)
+		clilog.Infof("  Release: jmp delete leases %s\n", run.Lease.ID)
 	}
 }
 

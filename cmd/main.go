@@ -331,6 +331,7 @@ func main() {
 			Client:    mgr.GetClient(),
 			APIReader: mgr.GetAPIReader(),
 			Scheme:    mgr.GetScheme(),
+			Recorder:  mgr.GetEventRecorder("testrun-controller"),
 		}
 		if err = testRunReconciler.SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "TestRun")

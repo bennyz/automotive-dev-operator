@@ -6,7 +6,7 @@ import (
 
 // TestRunPhase is where a TestRun stands. Passed, Failed, Error and Cancelled
 // are final.
-// +kubebuilder:validation:Enum=Pending;WaitingForBoard;Flashing;Running;Passed;Failed;Error;Cancelled
+// +kubebuilder:validation:Enum=Pending;WaitingForBoard;Flashing;Booting;Testing;Passed;Failed;Error;Cancelled
 type TestRunPhase string
 
 const (
@@ -16,8 +16,10 @@ const (
 	TestRunWaitingForBoard TestRunPhase = "WaitingForBoard"
 	// TestRunFlashing means the image is being written to the board.
 	TestRunFlashing TestRunPhase = "Flashing"
-	// TestRunRunning means the boot check or the suite is in progress.
-	TestRunRunning TestRunPhase = "Running"
+	// TestRunBooting means the boot check is in progress.
+	TestRunBooting TestRunPhase = "Booting"
+	// TestRunTesting means the suite is running.
+	TestRunTesting TestRunPhase = "Testing"
 	// TestRunPassed means the image booted and any suite passed.
 	TestRunPassed TestRunPhase = "Passed"
 	// TestRunFailed means the image misbehaved: it did not boot, or the suite
@@ -176,6 +178,23 @@ type TestRunLease struct {
 	// ID is the lease's name in Jumpstarter.
 	ID    string            `json:"id"`
 	State TestRunLeaseState `json:"state"`
+	// Message says why a release failed.
+	// +kubebuilder:validation:MaxLength=1024
+	// +optional
+	Message string `json:"message,omitempty"`
+}
+
+// TestRunStep is a step that a TestRun has reached.
+type TestRunStep struct {
+	// Name is clone (fetching the suite), lease (waiting for a board), flash,
+	// boot or suite.
+	Name string `json:"name"`
+
+	StartTime metav1.Time `json:"startTime"`
+
+	// CompletionTime is unset while the step is running.
+	// +optional
+	CompletionTime *metav1.Time `json:"completionTime,omitempty"`
 }
 
 // TestRunMeasurements are what a run measured on the board.
@@ -197,6 +216,12 @@ type TestRunStatus struct {
 	// +kubebuilder:validation:MaxLength=1024
 	// +optional
 	Message string `json:"message,omitempty"`
+
+	// Steps are the steps that the run has reached, in order. A step that the run
+	// does not need, or did not get to, is left out.
+	// +listType=atomic
+	// +optional
+	Steps []TestRunStep `json:"steps,omitempty"`
 
 	// TaskRunName is the Tekton TaskRun that runs the test.
 	// +optional

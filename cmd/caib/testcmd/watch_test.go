@@ -42,8 +42,8 @@ func TestWatchResumesLogsUntilTheyAreComplete(t *testing.T) {
 	h := watchHandler(t, func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/logs") {
 			// The run goes on for a few polls after its logs are complete.
-			phase := api.TestRunRunning
-			if polls.Add(1) > 6 {
+			phase := api.TestRunTesting
+			if len(streams) >= 3 && polls.Add(1) > 6 {
 				phase = api.TestRunPassed
 			}
 			writeRun(w, phase)
@@ -75,6 +75,97 @@ func TestWatchResumesLogsUntilTheyAreComplete(t *testing.T) {
 	if strings.Count(output, "one\n") != 1 || strings.Count(output, "two\n") != 1 {
 		t.Errorf("logs:\n%s", output)
 	}
+}
+
+// A step can be silent for long, so the phases are shown beside the logs.
+func TestWatchShowsPhasesWhileFollowingLogs(t *testing.T) {
+	phases := []api.TestRunPhase{api.TestRunWaitingForBoard, api.TestRunFlashing, api.TestRunBooting}
+	var polls atomic.Int32
+	booting, logsEnded := make(chan struct{}), make(chan struct{})
+	h := watchHandler(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/logs") {
+			defer close(logsEnded)
+			_, _ = io.WriteString(w, "lease output\n")
+			w.(http.Flusher).Flush()
+			select {
+			case <-booting:
+			case <-time.After(5 * time.Second):
+				t.Error("nobody asked for the phase while the logs were open")
+			}
+			_, _ = fmt.Fprintln(w, buildcontract.LogStreamCompleted)
+			return
+		}
+		poll := int(polls.Add(1))
+		select {
+		case <-logsEnded:
+			writeRun(w, api.TestRunPassed)
+		default:
+			writeRun(w, phases[min(poll, len(phases))-1])
+		}
+		if poll == len(phases) {
+			close(booting)
+		}
+	})
+	output := captureStdout(t, func() {
+		if _, err := h.watch(t.Context(), "demo", true); err != nil {
+			t.Error(err)
+		}
+	})
+	for _, want := range []string{"lease output", "status: WaitingForBoard\n", "status: Flashing\n", "status: Booting\n"} {
+		if strings.Count(output, want) != 1 {
+			t.Errorf("not one %q in:\n%s", want, output)
+		}
+	}
+}
+
+func TestAwaitRelease(t *testing.T) {
+	run := func(state api.TestRunLeaseState) *buildcontract.TestRun {
+		return &buildcontract.TestRun{Name: "demo", Phase: api.TestRunPassed, Lease: &api.TestRunLease{ID: "lease-1", State: state}}
+	}
+	for _, tc := range []struct {
+		name   string
+		start  *buildcontract.TestRun
+		states []api.TestRunLeaseState // of each poll, "" for a failed one; the last one repeats
+		want   api.TestRunLeaseState
+		polls  bool
+	}{
+		{name: "released", start: run(api.TestRunLeaseReleasing), states: []api.TestRunLeaseState{"Releasing", "", "Released"}, want: api.TestRunLeaseReleased, polls: true},
+		{name: "release failed", start: run(api.TestRunLeaseReleasing), states: []api.TestRunLeaseState{"ReleaseFailed"}, want: api.TestRunLeaseReleaseFailed, polls: true},
+		{name: "release without end", start: run(api.TestRunLeaseReleasing), states: []api.TestRunLeaseState{"Releasing"}, want: api.TestRunLeaseReleasing, polls: true},
+		{name: "outage without end", start: run(api.TestRunLeaseReleasing), states: []api.TestRunLeaseState{""}, want: api.TestRunLeaseReleasing, polls: true},
+		{name: "board kept", start: run(api.TestRunLeaseHeld), want: api.TestRunLeaseHeld},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var polls atomic.Int32
+			h := watchHandler(t, func(w http.ResponseWriter, _ *http.Request) {
+				state := tc.states[min(int(polls.Add(1)), len(tc.states))-1]
+				if state == "" {
+					http.Error(w, "{}", http.StatusBadGateway)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(run(state))
+			})
+			h.releaseWait = 100 * time.Millisecond
+			got := h.awaitRelease(t.Context(), tc.start)
+			if got.Phase != api.TestRunPassed || got.Lease.State != tc.want || (polls.Load() > 0) != tc.polls {
+				t.Errorf("lease %s after %d polls, want %s", got.Lease.State, polls.Load(), tc.want)
+			}
+		})
+	}
+	t.Run("run without a lease of its own", func(t *testing.T) {
+		start := &buildcontract.TestRun{Name: "demo", Phase: api.TestRunPassed}
+		if got := (&Handler{}).awaitRelease(t.Context(), start); got != start {
+			t.Errorf("run = %+v", got)
+		}
+	})
+	t.Run("interrupted", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		h := &Handler{pollInterval: time.Minute, releaseWait: time.Minute}
+		if got := h.awaitRelease(ctx, run(api.TestRunLeaseReleasing)); got.Phase != api.TestRunPassed {
+			t.Errorf("run = %+v", got)
+		}
+	})
 }
 
 func TestWatchReadsLogsOfFinishedRun(t *testing.T) {
@@ -113,7 +204,7 @@ func TestWatchToleratesOutages(t *testing.T) {
 				case 0:
 					writeRun(w, api.TestRunPassed)
 				case http.StatusOK:
-					writeRun(w, api.TestRunRunning)
+					writeRun(w, api.TestRunTesting)
 				default:
 					http.Error(w, "{}", status)
 				}
@@ -129,19 +220,15 @@ func TestWatchToleratesOutages(t *testing.T) {
 	}
 }
 
-// A long log stream passes without polls. The first failed poll after it must
-// not look like the end of a long outage.
+// The first failed poll after a long time without any must not look like the end
+// of a long outage.
 func TestWatchCountsOutagesFromTheirStart(t *testing.T) {
 	var polls atomic.Int32
-	h := watchHandler(t, func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/logs") {
-			time.Sleep(100 * time.Millisecond)
-			_, _ = fmt.Fprintln(w, buildcontract.LogStreamCompleted)
-			return
-		}
+	h := watchHandler(t, func(w http.ResponseWriter, _ *http.Request) {
 		switch polls.Add(1) {
 		case 1:
-			writeRun(w, api.TestRunRunning)
+			time.Sleep(100 * time.Millisecond)
+			writeRun(w, api.TestRunTesting)
 		case 2:
 			http.Error(w, "{}", http.StatusBadGateway)
 		default:
@@ -149,7 +236,7 @@ func TestWatchCountsOutagesFromTheirStart(t *testing.T) {
 		}
 	})
 	captureStdout(t, func() {
-		if _, err := h.watch(t.Context(), "demo", true); err != nil {
+		if _, err := h.watch(t.Context(), "demo", false); err != nil {
 			t.Errorf("gave up: %v", err)
 		}
 	})
@@ -159,7 +246,7 @@ func TestWatchStopsWhenInterrupted(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	h := watchHandler(t, func(w http.ResponseWriter, _ *http.Request) {
 		cancel()
-		writeRun(w, api.TestRunRunning)
+		writeRun(w, api.TestRunTesting)
 	})
 	if _, err := h.watch(ctx, "demo", false); !errors.Is(err, context.Canceled) {
 		t.Errorf("err %v", err)

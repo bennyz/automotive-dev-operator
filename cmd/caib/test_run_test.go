@@ -13,10 +13,12 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	api "github.com/centos-automotive-suite/automotive-dev-operator/api/v1alpha1"
 	"github.com/centos-automotive-suite/automotive-dev-operator/cmd/caib/clilog"
 	"github.com/centos-automotive-suite/automotive-dev-operator/internal/buildcontract"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 const (
@@ -122,9 +124,12 @@ func runCaib(t *testing.T, server string, args ...string) (string, error) {
 
 func finishedRun(phase api.TestRunPhase, message string) buildcontract.TestRun {
 	bootMillis := int64(41234)
+	leased := metav1.NewTime(time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC))
+	flashing, booting := metav1.NewTime(leased.Add(2*time.Minute)), metav1.NewTime(leased.Add(8*time.Minute))
 	return buildcontract.TestRun{
 		Name: "demo", Phase: phase, Message: message, Image: "quay.io/org/disk@sha256:aaa", Target: "ride4", Exporter: "board-7",
 		RequestedBy: "bob", TaskRunName: "testrun-1", Measurements: &api.TestRunMeasurements{BootMillis: &bootMillis},
+		Steps: []api.TestRunStep{{Name: "lease", StartTime: leased, CompletionTime: &flashing}, {Name: "flash", StartTime: flashing, CompletionTime: &booting}},
 	}
 }
 
@@ -250,8 +255,10 @@ func TestImageTestOutput(t *testing.T) {
 		args      []string
 		want, not []string
 	}{
-		{"passed", withLease(passed, api.TestRunLeaseReleasing), nil, []string{"passed", "41.2s", "board-7"}, []string{"lease-1", "suite output"}},
-		{"kept board", withLease(failed, api.TestRunLeaseHeld), nil, []string{"jmp shell --lease lease-1", "jmp delete leases lease-1"}, nil},
+		{"passed", withLease(passed, api.TestRunLeaseReleased), nil, []string{"passed", "41.2s", "board-7", "lease 2m0s, flash 6m0s", "board was released"}, []string{"lease-1", "suite output"}},
+		{"kept board", withLease(failed, api.TestRunLeaseHeld), nil, []string{"jmp shell --lease lease-1", "jmp delete leases lease-1"}, []string{"released"}},
+		{"release failed", withLease(passed, api.TestRunLeaseReleaseFailed), nil, []string{"passed", "jmp delete leases lease-1"}, []string{"jmp shell", "was released"}},
+		{"lease of the user's own", passed, nil, []string{"passed"}, []string{"leased", "released"}},
 		{"followed", passed, []string{"--follow"}, []string{"suite output", "passed"}, nil},
 		{"not waited for", passed, []string{"--wait=false"}, []string{"caib test-run logs demo"}, []string{"passed"}},
 	} {
@@ -278,8 +285,24 @@ func TestImageTestOutput(t *testing.T) {
 	})
 }
 
+// The verdict comes first and the release after it.
+func TestImageTestWaitsForTheRelease(t *testing.T) {
+	cli := &testRunCLI{run: finishedRun(api.TestRunFailed, "no boot")}
+	cli.run.Lease = &api.TestRunLease{ID: "lease-1", State: api.TestRunLeaseReleasing}
+	polls := 0
+	cli.onGet = func() {
+		if polls++; polls == 2 {
+			cli.run.Lease = &api.TestRunLease{ID: "lease-1", State: api.TestRunLeaseReleased}
+		}
+	}
+	output, err := cli.exec(t, "image", "test", "quay.io/org/disk:v1", "--release-lease", "always")
+	if polls != 2 || !strings.Contains(output, "board was released") || exitCode(err) != 1 {
+		t.Errorf("%d polls, exit code %d, output:\n%s", polls, exitCode(err), output)
+	}
+}
+
 func TestImageTestInterruptDetaches(t *testing.T) {
-	running := buildcontract.TestRun{Name: "demo", Phase: api.TestRunRunning}
+	running := buildcontract.TestRun{Name: "demo", Phase: api.TestRunTesting}
 	cli := &testRunCLI{run: running, onGet: func() { _ = syscall.Kill(syscall.Getpid(), syscall.SIGINT) }}
 	_, err := cli.exec(t, "image", "test", "quay.io/org/disk:v1")
 	if exitCode(err) != 130 || !strings.Contains(err.Error(), "caib test-run cancel demo") {
@@ -294,7 +317,8 @@ func TestImageTestInterruptDetaches(t *testing.T) {
 
 func TestTestRunCommands(t *testing.T) {
 	run := finishedRun(api.TestRunFailed, "no boot")
-	run.Lease = &api.TestRunLease{ID: "lease-1", State: api.TestRunLeaseHeld}
+	run.Lease = &api.TestRunLease{ID: "lease-1", State: api.TestRunLeaseReleaseFailed, Message: "token expired"}
+	run.Steps = append(run.Steps, api.TestRunStep{Name: "boot", StartTime: *run.Steps[1].CompletionTime})
 	run.Suite = &api.TestSuite{Git: &api.TestSuiteGit{URL: "https://example.com/tests", Path: "smoke"}, Command: []string{"pytest", "-x"}}
 	run.SuiteCommit = "abc123"
 	for _, tc := range []struct {
@@ -305,7 +329,8 @@ func TestTestRunCommands(t *testing.T) {
 		{"list", "GET /v1/tests?all=false", []string{"NAME", "demo", "Failed", "ride4", "board-7", "41.2s", "bob"}},
 		{"list --all --build b --target ride4 --digest sha256:a", "GET /v1/tests?all=true&build=b&digest=sha256%3Aa&target=ride4", nil},
 		{"list --output-format json", "GET /v1/tests?all=false", []string{`"name": "demo"`}},
-		{"show demo", "GET /v1/tests/demo", []string{"no boot", "pytest -x", "https://example.com/tests", "abc123", "lease-1", "Held", "quay.io/org/disk@sha256:aaa"}},
+		{"show demo", "GET /v1/tests/demo", []string{"no boot", "pytest -x", "https://example.com/tests", "abc123", "lease-1 (ReleaseFailed: token expired)",
+			"Step lease", "2m0s", "Step flash", "6m0s", "Step boot", "since 2026-12-24T10:08:00Z", "quay.io/org/disk@sha256:aaa"}},
 		{"show demo --output-format json", "GET /v1/tests/demo", []string{`"phase": "Failed"`}},
 		{"logs demo", "GET /v1/tests/demo/logs?follow=true", []string{"suite output", "Failed", "no boot"}},
 		{"cancel demo", "POST /v1/tests/demo/cancel", []string{"demo"}},

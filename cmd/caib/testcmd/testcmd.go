@@ -5,6 +5,7 @@ package testcmd
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	api "github.com/centos-automotive-suite/automotive-dev-operator/api/v1alpha1"
@@ -32,14 +33,21 @@ type Handler struct {
 	// giveUpAfter is how long the Build API may be out of reach before watch
 	// stops waiting for a run.
 	giveUpAfter time.Duration
+	// releaseWait is how long to wait for a finished run's board to be released.
+	releaseWait time.Duration
+	// apiLock guards the connection's token, which a request may renew.
+	apiLock sync.Mutex
 }
 
 // NewHandler creates a handler.
 func NewHandler(opts Options) *Handler {
-	return &Handler{opts: opts, pollInterval: 5 * time.Second, giveUpAfter: 5 * time.Minute}
+	return &Handler{opts: opts, pollInterval: 5 * time.Second, giveUpAfter: 5 * time.Minute, releaseWait: 2 * time.Minute}
 }
 
+// api makes requests one at a time.
 func (h *Handler) api(fn func(*buildapiclient.Client) error) error {
+	h.apiLock.Lock()
+	defer h.apiLock.Unlock()
 	connection := h.opts.Connection
 	server := strings.TrimSpace(connection.ServerURL)
 	if server == "" {
@@ -63,6 +71,14 @@ func describePhase(run *buildcontract.TestRun) string {
 		return string(run.Phase)
 	}
 	return fmt.Sprintf("%s - %s", run.Phase, run.Message)
+}
+
+// stepTime says how long a step took, or since when it has been running.
+func stepTime(step api.TestRunStep) string {
+	if step.CompletionTime == nil {
+		return "since " + step.StartTime.UTC().Format(time.RFC3339)
+	}
+	return step.CompletionTime.Sub(step.StartTime.Time).Round(time.Second).String()
 }
 
 func bootTime(measurements *api.TestRunMeasurements) string {

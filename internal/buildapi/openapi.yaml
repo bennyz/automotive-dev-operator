@@ -809,7 +809,7 @@ components:
           type: string
         phase:
           type: string
-          enum: [Pending, WaitingForBoard, Flashing, Running, Passed, Failed, Error, Cancelled]
+          enum: [Pending, WaitingForBoard, Flashing, Booting, Testing, Passed, Failed, Error, Cancelled]
           description: The last four are final. Failed means that the image misbehaved, Error that the run could not judge it.
         message:
           type: string
@@ -827,6 +827,11 @@ components:
           type: boolean
         suite:
           $ref: '#/components/schemas/TestSuite'
+        steps:
+          type: array
+          description: The steps that the run has reached, in order
+          items:
+            $ref: '#/components/schemas/TestRunStep'
         exporter:
           type: string
           description: The board the run used, known once it has finished
@@ -858,6 +863,23 @@ components:
           type: string
           enum: [Held, Releasing, Released, ReleaseFailed]
           description: Once the run has finished, a lease that is Held or ReleaseFailed keeps its board until it expires
+        message:
+          type: string
+          description: Why the release failed
+    TestRunStep:
+      type: object
+      required: [name, startTime]
+      properties:
+        name:
+          type: string
+          description: clone (fetching the suite), lease (waiting for a board), flash, boot or suite
+        startTime:
+          type: string
+          format: date-time
+        completionTime:
+          type: string
+          format: date-time
+          description: Unset while the step is running
     TestRunMeasurements:
       type: object
       properties:

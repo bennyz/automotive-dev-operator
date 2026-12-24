@@ -60,6 +60,8 @@ type TestRun struct {
 	Target    string                        `json:"target,omitempty"`
 	SkipFlash bool                          `json:"skipFlash,omitempty"`
 	Suite     *automotivev1alpha1.TestSuite `json:"suite,omitempty"`
+	// Steps are the steps that the run has reached, in order.
+	Steps []automotivev1alpha1.TestRunStep `json:"steps,omitempty"`
 	// Exporter is the board the run used, known once the run has finished.
 	Exporter string `json:"exporter,omitempty"`
 	// Lease is the lease the run created.

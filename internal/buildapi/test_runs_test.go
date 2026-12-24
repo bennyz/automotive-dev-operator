@@ -22,6 +22,7 @@ import (
 	"github.com/containers/image/v5/types"
 	"github.com/gin-gonic/gin"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
@@ -503,11 +504,13 @@ func TestListTestRuns(t *testing.T) {
 
 func TestGetTestRun(t *testing.T) {
 	bootMillis, finished := int64(11400), metav1.NewTime(time.Date(2026, 12, 23, 12, 30, 0, 0, time.UTC))
+	steps := []api.TestRunStep{{Name: "lease", StartTime: metav1.NewTime(finished.Add(-time.Hour)), CompletionTime: &finished}}
 	k8s := newFakeClient(storedTestRun("demo", "bob", func(r *api.TestRun) {
 		r.Annotations[labels.ImageBuildName] = "my-build"
 		r.Status = api.TestRunStatus{
 			Phase: api.TestRunFailed, Message: "the suite exited with 1", TaskRunName: "testrun-1", Exporter: "ride4-07",
-			Lease:       &api.TestRunLease{ID: "testrun-1", State: api.TestRunLeaseHeld},
+			Lease:       &api.TestRunLease{ID: "testrun-1", State: api.TestRunLeaseReleaseFailed, Message: "token expired"},
+			Steps:       steps,
 			SuiteCommit: "4f2c1d7", Measurements: &api.TestRunMeasurements{BootMillis: &bootMillis}, CompletionTime: &finished,
 		}
 	}))
@@ -518,7 +521,8 @@ func TestGetTestRun(t *testing.T) {
 		t.Fatalf("%d %s: %v", response.Code, response.Body, err)
 	}
 	if got.Phase != api.TestRunFailed || got.Message != "the suite exited with 1" || got.RequestedBy != "bob" || got.Build != "my-build" ||
-		got.Exporter != "ride4-07" || got.Lease == nil || got.Lease.ID != "testrun-1" || got.SuiteCommit != "4f2c1d7" ||
+		got.Exporter != "ride4-07" || got.Lease == nil || got.Lease.ID != "testrun-1" || got.Lease.Message != "token expired" ||
+		!equality.Semantic.DeepEqual(got.Steps, steps) || got.SuiteCommit != "4f2c1d7" ||
 		got.Measurements == nil || *got.Measurements.BootMillis != bootMillis || got.CompletionTime != "2026-12-23T12:30:00Z" {
 		t.Errorf("run = %s", response.Body)
 	}
@@ -538,7 +542,7 @@ func TestCancelAndDeleteTestRun(t *testing.T) {
 	}{
 		{name: "not started", wantCancel: 200, wantDelete: 409},
 		{name: "waiting for a board", status: api.TestRunStatus{Phase: api.TestRunWaitingForBoard, Lease: lease(api.TestRunLeaseHeld)}, wantCancel: 200, wantDelete: 409},
-		{name: "running", status: api.TestRunStatus{Phase: api.TestRunRunning, Lease: lease(api.TestRunLeaseHeld)}, wantCancel: 200, wantDelete: 409},
+		{name: "running", status: api.TestRunStatus{Phase: api.TestRunTesting, Lease: lease(api.TestRunLeaseHeld)}, wantCancel: 200, wantDelete: 409},
 		// Its lease is released with the Jumpstarter client that the run owns.
 		{name: "passed, lease not released yet", status: api.TestRunStatus{Phase: api.TestRunPassed, Exporter: "board-1", Lease: lease(api.TestRunLeaseHeld)}, wantCancel: 409, wantDelete: 409},
 		{name: "cancelled, lease being released", status: api.TestRunStatus{Phase: api.TestRunCancelled, Lease: lease(api.TestRunLeaseReleasing)}, wantCancel: 409, wantDelete: 409},
@@ -587,7 +591,7 @@ func TestStreamTestRunLogs(t *testing.T) {
 			Status:     corev1.PodStatus{Phase: phase},
 		}
 	}
-	started := api.TestRunStatus{Phase: api.TestRunRunning, TaskRunName: "testrun-1"}
+	started := api.TestRunStatus{Phase: api.TestRunTesting, TaskRunName: "testrun-1"}
 	for _, tc := range []struct {
 		name   string
 		status api.TestRunStatus
@@ -680,7 +684,7 @@ func TestTestRunLogsCutOffHaveNoEndMarker(t *testing.T) {
 	}))
 	defer cluster.Close()
 	k8s := newFakeClient(storedTestRun("demo", "bob", func(r *api.TestRun) {
-		r.Status = api.TestRunStatus{Phase: api.TestRunRunning, TaskRunName: "testrun-1"}
+		r.Status = api.TestRunStatus{Phase: api.TestRunTesting, TaskRunName: "testrun-1"}
 	}))
 	server := newTestRunServer(t, k8s, func(deps *apiDependencies) {
 		deps.getRESTConfigFromRequest = func(*gin.Context) (*rest.Config, error) { return &rest.Config{Host: cluster.URL}, nil }
@@ -702,7 +706,7 @@ func TestTestRunResponseTellsWhetherTheBoardIsKept(t *testing.T) {
 		state   api.TestRunLeaseState
 		want    api.TestRunLeaseState
 	}{
-		{api.TestRunRunning, api.ReleaseLeaseAlways, api.TestRunLeaseHeld, api.TestRunLeaseHeld},
+		{api.TestRunTesting, api.ReleaseLeaseAlways, api.TestRunLeaseHeld, api.TestRunLeaseHeld},
 		{api.TestRunPassed, api.ReleaseLeaseOnSuccess, api.TestRunLeaseHeld, api.TestRunLeaseReleasing},
 		{api.TestRunFailed, api.ReleaseLeaseOnSuccess, api.TestRunLeaseHeld, api.TestRunLeaseHeld},
 		{api.TestRunFailed, api.ReleaseLeaseAlways, api.TestRunLeaseHeld, api.TestRunLeaseReleasing},

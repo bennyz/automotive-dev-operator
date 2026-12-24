@@ -371,6 +371,7 @@ func testRunResponse(run *api.TestRun) buildcontract.TestRun {
 		Target:         run.Spec.Target,
 		SkipFlash:      run.Spec.SkipFlash,
 		Suite:          run.Spec.Suite,
+		Steps:          run.Status.Steps,
 		Exporter:       run.Status.Exporter,
 		Lease:          lease,
 		SuiteCommit:    run.Status.SuiteCommit,

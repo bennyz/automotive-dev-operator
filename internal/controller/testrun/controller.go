@@ -10,6 +10,7 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -30,6 +31,7 @@ type Reconciler struct {
 	// created moments ago.
 	APIReader client.Reader
 	Scheme    *runtime.Scheme
+	Recorder  events.EventRecorder
 }
 
 // +kubebuilder:rbac:groups=automotive.sdv.cloud.redhat.com,namespace=system,resources=testruns,verbs=get;list;watch
@@ -37,6 +39,7 @@ type Reconciler struct {
 // +kubebuilder:rbac:groups=automotive.sdv.cloud.redhat.com,namespace=system,resources=testruns/finalizers,verbs=update
 // +kubebuilder:rbac:groups=automotive.sdv.cloud.redhat.com,namespace=system,resources=operatorconfigs,verbs=get;list;watch
 // +kubebuilder:rbac:groups=tekton.dev,namespace=system,resources=taskruns,verbs=get;list;watch;create;patch
+// +kubebuilder:rbac:groups=events.k8s.io,namespace=system,resources=events,verbs=create;patch
 
 // Reconcile moves a TestRun towards its verdict, then releases its lease.
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -100,17 +103,35 @@ func (r *Reconciler) follow(ctx context.Context, run *automotivev1alpha1.TestRun
 	if equality.Semantic.DeepEqual(status, run.Status) {
 		return nil
 	}
-	run.Status = status
-	return r.Status().Update(ctx, run)
+	return r.save(ctx, run, status)
 }
 
 // finish ends a run that has no TaskRun to observe.
 func (r *Reconciler) finish(ctx context.Context, run *automotivev1alpha1.TestRun, phase automotivev1alpha1.TestRunPhase, message string) error {
 	now := metav1.Now()
-	run.Status.Phase = phase
-	run.Status.Message = terminal.Bound(message, 1024)
-	run.Status.CompletionTime = &now
-	return r.Status().Update(ctx, run)
+	status := *run.Status.DeepCopy()
+	status.Phase = phase
+	status.Message = terminal.Bound(message, 1024)
+	status.CompletionTime = &now
+	return r.save(ctx, run, status)
+}
+
+// save writes the run's status, and then tells events and metrics about a new
+// phase or the end of a release. Whoever fails to write a status does not
+// report it, so each change is reported once.
+func (r *Reconciler) save(ctx context.Context, run *automotivev1alpha1.TestRun, status automotivev1alpha1.TestRunStatus) error {
+	before := run.Status
+	run.Status = status
+	if err := r.Status().Update(ctx, run); err != nil {
+		return err
+	}
+	if status.Phase != before.Phase {
+		r.reportPhase(run)
+	}
+	if status.Lease != nil && before.Lease != nil && status.Lease.State != before.Lease.State {
+		r.reportLease(run)
+	}
+	return nil
 }
 
 // releaseLease releases the lease a finished run created, if it should.
@@ -118,7 +139,7 @@ func (r *Reconciler) releaseLease(ctx context.Context, run *automotivev1alpha1.T
 	if !run.MustReleaseLease() {
 		return nil
 	}
-	lease := run.Status.Lease
+	lease := *run.Status.Lease
 	name := lease.ID + "-release"
 	tr, err := r.taskRun(ctx, run, name)
 	if err != nil {
@@ -136,12 +157,12 @@ func (r *Reconciler) releaseLease(ctx context.Context, run *automotivev1alpha1.T
 			return err
 		}
 	}
-	state := releaseState(tr)
-	if state == lease.State {
+	status := *run.Status.DeepCopy()
+	*status.Lease = released(lease, tr)
+	if *status.Lease == lease {
 		return nil
 	}
-	lease.State = state
-	return r.Status().Update(ctx, run)
+	return r.save(ctx, run, status)
 }
 
 func cancelRequested(run *automotivev1alpha1.TestRun) bool {

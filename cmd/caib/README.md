@@ -570,6 +570,18 @@ Test runs need the `TestRuns` feature gate in the OperatorConfig (`spec.featureG
 | `-f`, `--follow` | `false` | Follow the run's logs |
 | `-w`, `--wait` | `true` | Wait for the verdict |
 
+While it waits, `caib` prints each phase of the run, with or without `--follow`:
+
+| Phase | Meaning |
+|-------|---------|
+| `Pending` | The run's pod has not started, followed by the reason if there is one, or it is fetching the suite |
+| `WaitingForBoard` | The lease has no board yet |
+| `Flashing` | The image is being written to the board |
+| `Booting` | The boot check is in progress |
+| `Testing` | The suite is running |
+
+Once there is a verdict, it waits up to two minutes for the board to be released, and prints how long each step took. The release does not change the exit code.
+
 The exit code is the verdict, as `git bisect run` reads it:
 
 | Exit code | Meaning |
@@ -592,6 +604,9 @@ caib image test --build my-os-build \
 
 # Test a board that is already flashed and leased
 caib image test --build my-os-build --lease lease-abc123 --no-flash
+
+# In CI: all logs in the job's log, the result in a file, and no board left behind
+caib image test --build my-os-build --follow --release-lease always --output-format json > result.json
 ```
 
 ### image logs
@@ -1230,7 +1245,7 @@ Manage the runs that [`caib image test`](#image-test) starts. You can read every
 
 ```bash
 caib test-run list [--all] [--build <build-name>] [--target <target>] [--digest sha256:...]
-caib test-run show <name>
+caib test-run show <name>      # with the time each step took
 caib test-run logs <name>      # follows the run until it has finished
 caib test-run cancel <name>    # also releases a board that the run leased
 caib test-run delete <name>    # once it has finished and released its board

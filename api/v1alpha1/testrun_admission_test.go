@@ -90,7 +90,7 @@ func TestTestRunAdmission(t *testing.T) {
 		if run.Spec.ReleaseLease != ReleaseLeaseOnSuccess || run.Spec.TimeoutMinutes != 60 {
 			t.Fatalf("defaults = %q, %d", run.Spec.ReleaseLease, run.Spec.TimeoutMinutes)
 		}
-		for _, phase := range []TestRunPhase{TestRunRunning, TestRunFailed} {
+		for _, phase := range []TestRunPhase{TestRunBooting, TestRunTesting, TestRunFailed} {
 			run.Status.Phase = phase
 			if err := k8s.Status().Update(t.Context(), run); err != nil {
 				t.Fatalf("to %s: %v", phase, err)
