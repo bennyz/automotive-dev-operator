@@ -40,6 +40,10 @@ class RunError(Exception):
     """The run could not judge the image."""
 
 
+class LookupFailed(RunError):
+    """Jumpstarter did not say how the lease is doing."""
+
+
 def write_result(name, value):
     # All results of a step share 4 KiB, and Tekton drops them all beyond that.
     (RESULTS / name).write_bytes(str(value).encode()[:1000].decode(errors="ignore").encode())
@@ -59,13 +63,13 @@ def lease():
             "--duration", CONFIG["leaseDuration"], *tags, "-o", "name",
         )
         if created.returncode:
-            raise RunError(f"could not create a lease for {CONFIG['selector']}")
+            raise RunError(f"could not create a lease for {CONFIG['selector']}: {complaint(created)}")
     deadline = time.monotonic() + CONFIG["boardWaitSeconds"]
     while time.monotonic() < deadline:
         time.sleep(POLL_SECONDS)
         try:
             held = active_lease(lease_id)
-        except subprocess.CalledProcessError:
+        except LookupFailed:
             print("Could not look up the lease, trying again", flush=True)
             continue
         if held is None:
@@ -109,8 +113,9 @@ def release():
     if active_lease(lease_id) is None:
         print(f"Lease {lease_id} has already ended")
         return
-    if jmp("delete", "leases", lease_id).returncode:
-        raise RunError(f"could not release lease {lease_id}")
+    deleted = jmp("delete", "leases", lease_id)
+    if deleted.returncode:
+        raise RunError(f"could not release lease {lease_id}: {complaint(deleted)}")
 
 
 # --- Jumpstarter ---
@@ -130,13 +135,25 @@ def use_client_config():
 
 
 def jmp(*args, **kwargs):
+    """Run a jmp command. Its stderr goes to the log and stays in the result, for complaint."""
     config = ["--client-config", os.environ["JMP_CLIENT_CONFIG"]]
-    return subprocess.run(["jmp", *args[:2], *config, *args[2:]], **kwargs)
+    done = subprocess.run(["jmp", *args[:2], *config, *args[2:]], stderr=subprocess.PIPE, **kwargs)
+    sys.stderr.buffer.write(done.stderr)
+    sys.stderr.flush()
+    return done
+
+
+def complaint(done):
+    """Return the last thing that a failed jmp command said."""
+    lines = [line.strip() for line in done.stderr.decode(errors="replace").splitlines() if line.strip()]
+    return lines[-1].removeprefix("Error: ") if lines else f"jmp exited with code {done.returncode}"
 
 
 def active_lease(lease_id):
     """Return the lease, or None once it has ended."""
-    listed = jmp("get", "leases", "-o", "json", check=True, stdout=subprocess.PIPE)
+    listed = jmp("get", "leases", "-o", "json", stdout=subprocess.PIPE)
+    if listed.returncode:
+        raise LookupFailed(f"could not look up lease {lease_id}: {complaint(listed)}")
     return next((held for held in json.loads(listed.stdout)["leases"] if held["name"] == lease_id), None)
 
 

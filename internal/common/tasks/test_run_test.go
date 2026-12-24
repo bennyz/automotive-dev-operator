@@ -18,7 +18,7 @@ import (
 
 // fakeJmp stands in for jmp. Each jmp get leases prints the next line of
 // $LEASES, and the last one from then on. With a lease's name it prints $LEASE,
-// and fails without one. Each jmp shell behaves as the next
+// and fails without one. jmp explains failures on stderr. Each jmp shell behaves as the next
 // word of $SHELLS says: run the command, or end as jmp does when the lease has
 // ended, the board cannot be reached, or the lease ends during the command.
 const fakeJmp = `#!/bin/bash
@@ -31,8 +31,8 @@ next() { # name, values: one per line
 }
 case "$1" in
     login) ;;
-    create) exit "${CREATE_EXIT:-0}" ;;
-    delete) exit "${DELETE_EXIT:-0}" ;;
+    create) [[ "${CREATE_EXIT:-0}" == 0 ]] || { echo "Error: not allowed" >&2; exit "$CREATE_EXIT"; } ;;
+    delete) [[ "${DELETE_EXIT:-0}" == 0 ]] || { printf 'Trying\nError: token expired\n\n' >&2; exit "$DELETE_EXIT"; } ;;
     get)
         # jmp get leases --client-config FILE [NAME] -o json
         if [[ "$5" != -o ]]; then
@@ -41,7 +41,8 @@ case "$1" in
             exit
         fi
         leases=$(next leases "$LEASES")
-        [[ "$leases" == fail ]] && exit 1
+        [[ "$leases" == fail ]] && { echo "Error: unavailable" >&2; exit 1; }
+        [[ "$leases" == crash ]] && exit 3
         echo "$leases"
         ;;
     shell)
@@ -184,7 +185,7 @@ func TestTestRunLeaseStep(t *testing.T) {
 		{name: "waits for a board", config: created, leases: []string{leaseWaiting, leaseWaiting, leaseOnBoard}, wantExporter: "rpi-1"},
 		{name: "waits for the named lease's board", config: named, leases: []string{leaseWaiting, leaseOnBoard}, wantExporter: "rpi-1"},
 		{name: "survives a failed lookup", config: created, leases: []string{"fail", leaseOnBoard}, wantExporter: "rpi-1"},
-		{name: "lease cannot be created", config: created, createExit: "1", leases: []string{leaseGone}, wantError: "could not create a lease for board=rpi"},
+		{name: "lease cannot be created", config: created, createExit: "1", leases: []string{leaseGone}, wantError: "could not create a lease for board=rpi: not allowed"},
 		{name: "named lease has ended", config: named, leases: []string{leaseGone}, ended: endedExpired, wantError: "lease lease-1 has ended"},
 		{name: "named lease does not exist", config: named, leases: []string{leaseGone}, wantError: "lease lease-1 has ended or does not exist"},
 		{name: "no board matches", config: created, leases: []string{leaseWaiting, leaseGone}, ended: endedUnsatisfiable, wantError: "No exporter matches the selector board=rpi"},
@@ -339,11 +340,16 @@ func TestTestRunReleaseStep(t *testing.T) {
 		{name: "ends the lease", leases: leaseOnBoard, wantDelete: true},
 		{name: "ends a lease that waits for a board", leases: leaseWaiting, wantDelete: true},
 		{name: "lease has ended", leases: leaseGone},
-		{name: "release fails", leases: leaseOnBoard, deleteExit: "1", wantDelete: true, wantError: "could not release lease lease-1"},
+		{name: "release fails", leases: leaseOnBoard, deleteExit: "1", wantDelete: true, wantError: "could not release lease lease-1: token expired"},
+		{name: "lookup fails", leases: "fail", wantError: "could not look up lease lease-1: unavailable"},
+		{name: "lookup fails without a word", leases: "crash", wantError: "could not look up lease lease-1: jmp exited with code 3"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := runTestRunStep(t, "release", testRunConfig{LeaseID: "lease-1"}, []string{"LEASES=" + tc.leases, "DELETE_EXIT=" + tc.deleteExit}, nil)
 			got.expectVerdict(t, "", tc.wantError)
+			if tc.deleteExit != "" && !strings.Contains(got.output, "Trying") {
+				t.Errorf("jmp's own words are not in the log:\n%s", got.output)
+			}
 			if deleted := got.called("delete leases"); strings.HasSuffix(deleted, " lease-1") != tc.wantDelete {
 				t.Errorf("delete call = %q, want one: %v", deleted, tc.wantDelete)
 			}
@@ -461,6 +467,9 @@ func TestGenerateTestRunReleaseSpec(t *testing.T) {
 	expectNoAPIToken(t, spec)
 	if got := decodeTestRunConfig(t, spec.TaskSpec.Steps[0]).LeaseID; got != "lease-1" {
 		t.Errorf("releases lease %q", got)
+	}
+	if results := spec.TaskSpec.Results; len(results) != 1 || results[0].Name != TestRunResultError {
+		t.Errorf("results = %+v", results)
 	}
 	if len(spec.Workspaces) != 1 || spec.Workspaces[0].Secret.SecretName != "client" {
 		t.Errorf("workspaces = %+v", spec.Workspaces)

@@ -200,6 +200,7 @@ func GenerateTestRunReleaseSpec(plan TestRunPlan) tektonv1.TaskRunSpec {
 		TaskSpec: &tektonv1.TaskSpec{
 			Workspaces: []tektonv1.WorkspaceDeclaration{{Name: "jumpstarter-client", MountPath: "/workspace/jumpstarter-client"}},
 			Steps:      []tektonv1.Step{plan.step("release")},
+			Results:    []tektonv1.TaskResult{{Name: TestRunResultError, Type: tektonv1.ResultsTypeString}},
 		},
 		Retries:    3,
 		Timeout:    &metav1.Duration{Duration: 10 * time.Minute},
