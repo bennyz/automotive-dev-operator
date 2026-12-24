@@ -105,6 +105,17 @@ var (
 		[]string{"mode", "distro", "target", "format", "arch", "status"},
 	)
 
+	// BuildFailures splits the failures BuildTotal counts by their reason.
+	BuildFailures = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      "failures_total",
+			Help:      "Failed and cancelled ImageBuilds observed by this operator process by reason",
+		},
+		[]string{"mode", "target", "reason"},
+	)
+
 	RetainedBuilds = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: metricsNamespace,
@@ -175,6 +186,7 @@ func init() {
 		BuildDownloadedBytes,
 		BuildPeakWorkspaceBytes,
 		BuildTotal,
+		BuildFailures,
 		ActiveBuilds,
 		RetainedBuilds,
 		BuildMetricsReady,
@@ -247,6 +259,16 @@ func buildMetricStatus(b *automotivev1alpha1.ImageBuild) string {
 	return buildStatusFailure
 }
 
+// buildFailureReason is the reason the build's status gave when it ended.
+func buildFailureReason(b *automotivev1alpha1.ImageBuild) string {
+	for _, condition := range b.Status.Conditions {
+		if condition.Type == automotivev1alpha1.ImageBuildConditionReady {
+			return condition.Reason
+		}
+	}
+	return ""
+}
+
 func buildMetricLabels(b *automotivev1alpha1.ImageBuild, status string) []string {
 	return []string{b.Spec.GetMode(), b.Spec.GetDistro(), b.Spec.GetTarget(), b.Spec.GetExportFormat(), b.Spec.Architecture, status}
 }
@@ -316,6 +338,9 @@ func newBuildMetricsHandler(active prometheus.Gauge, retained *prometheus.GaugeV
 			if b.Spec.IsFlashEnabled() {
 				FlashTotal.WithLabelValues(b.Spec.GetTarget(), status)
 			}
+		}
+		for _, reason := range failureReasons {
+			BuildFailures.WithLabelValues(b.Spec.GetMode(), b.Spec.GetTarget(), string(reason))
 		}
 		observed[key] = observedBuild{uid: b.UID, completed: alreadyCompleted || terminal, labels: labels}
 		if timestamp := buildCompletionTime(b); terminal && buildMetricStatus(b) == buildStatusSuccess && timestamp != nil {

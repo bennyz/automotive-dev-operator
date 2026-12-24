@@ -34,7 +34,7 @@ func (r *ImageBuildReconciler) waitForBuildCache(ctx context.Context, imageBuild
 		r.buildLogger(imageBuild).Info("Waiting for the build cache to bind before placing the build", "reason", err.Error())
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
-	return ctrl.Result{}, r.updateStatus(ctx, imageBuild, phaseFailed, fmt.Sprintf(
+	return ctrl.Result{}, r.failBuild(ctx, imageBuild, reasonBuildCacheUnavailable, fmt.Sprintf(
 		"Build cache PVC %s did not bind within %d minutes", imageBuild.Spec.BuildCachePVC, int(buildCacheBindTimeout.Minutes())))
 }
 
