@@ -16,6 +16,7 @@ import (
 	"knative.dev/pkg/apis"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 func TestGitSourceSecretReadErrorIsRetryable(t *testing.T) {
@@ -299,5 +300,43 @@ func TestGitSourceMissingDiscoveryRestartsWithoutUnpinnedCheckout(t *testing.T) 
 	}
 	if tr.Spec.Workspaces[0].EmptyDir == nil {
 		t.Fatal("missing discovery must restart without binding the build PVC")
+	}
+}
+
+func TestGitSourceFailureQuotesFailedStep(t *testing.T) {
+	const tektonMessage = `"step-clone" exited with code 1: Error`
+	for _, tc := range []struct{ name, suffix, want string }{
+		{"discovery", "-source-discovery", "Git target discovery failed: "},
+		{"checkout", "-source", "Git source preparation failed: "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			name := safeDerivedName("git-build", tc.suffix)
+			ib := api.ImageBuild{
+				ObjectMeta: metav1.ObjectMeta{Name: "git-build", Namespace: "test-ns", UID: "build-uid"},
+				Spec: api.ImageBuildSpec{AIB: &api.AIBSpec{GitSource: &api.GitSource{
+					URL: "https://git.example.com/os.git", ManifestPath: "demo.aib.yml",
+				}}},
+				Status: api.ImageBuildStatus{Phase: api.ImageBuildPhasePending, SourceTaskRunName: name, PVCName: "source"},
+			}
+			r := newExpiryReconciler(ib)
+			r.Clientset, _ = stepLogClient(t, "clone-pod", "step-clone", "Cloning\nGit manifest must not be a symlink\n")
+			tr := testTaskRun(name, true, tektonMessage)
+			tr.Status.PodName = "clone-pod"
+			tr.Status.Steps = []tekton.StepState{stepState("clone", 1, "Error")}
+			if err := controllerutil.SetControllerReference(&ib, tr, r.Scheme); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.Create(ctx, tr); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.prepareGitSource(ctx, &ib); err != nil {
+				t.Fatal(err)
+			}
+			want := tc.want + tektonMessage + ". Last output: Cloning | Git manifest must not be a symlink"
+			if ib.Status.Phase != phaseFailed || ib.Status.Message != want {
+				t.Errorf("status %s\n got %q\nwant %q", ib.Status.Phase, ib.Status.Message, want)
+			}
+		})
 	}
 }

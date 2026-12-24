@@ -68,7 +68,7 @@ func (r *ImageBuildReconciler) prepareGitSource(ctx context.Context, ib *api.Ima
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
 	if !tr.IsSuccessful() {
-		return fail(fmt.Errorf("source TaskRun %s failed; inspect its logs and retry the build if the Git revision changed", name))
+		return ctrl.Result{}, r.updateStatus(ctx, ib, phaseFailed, r.taskFailureMessage(ctx, tr, "Git source preparation failed"))
 	}
 	commit, target := gitSourceResults(tr)
 	if !gitCommitPattern.MatchString(commit) || target == "" {
@@ -128,7 +128,7 @@ func (r *ImageBuildReconciler) prepareGitSourceCheckout(ctx context.Context, ib 
 		return "", false, ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
 	if !tr.IsSuccessful() {
-		return "", false, ctrl.Result{}, r.updateStatus(ctx, ib, phaseFailed, "Git target discovery failed; inspect its TaskRun logs")
+		return "", false, ctrl.Result{}, r.updateStatus(ctx, ib, phaseFailed, r.taskFailureMessage(ctx, tr, "Git target discovery failed"))
 	}
 	commit, target := gitSourceResults(tr)
 	if !gitCommitPattern.MatchString(commit) || target == "" {
