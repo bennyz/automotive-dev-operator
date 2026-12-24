@@ -666,6 +666,34 @@ For a quick broad search across all log formats:
 {kubernetes_namespace_name="automotive-dev-operator-system"} |= "<trace-id>"
 ```
 
+### Why builds fail
+
+A failed build keeps the last lines its failed step printed, after its pods and
+their logs are gone:
+
+```bash
+oc get imagebuild <name> -n automotive-dev-operator-system \
+  -o jsonpath='{.status.terminalResult.message}'
+```
+
+The reason of its `Ready` condition is also the `reason` label of
+`ado_build_failures_total`, which counts cancelled builds too:
+
+```promql
+sum by (reason) (increase(ado_build_failures_total[24h]))
+```
+
+| Reason | Meaning |
+|--------|---------|
+| `BuildFailed`, `PushFailed`, `FlashFailed` | That task of the pipeline failed |
+| `OutOfMemory`, `TimedOut` | A task ran out of memory or time, whichever task it was |
+| `SourceFailed` | The Git source could not be prepared |
+| `UploadTimedOut`, `UploadFailed` | The build's files never arrived, or could not be copied from its workspace |
+| `BuildCacheUnavailable` | The build cache's PVC did not bind |
+| `InvalidConfiguration` | The build or the OperatorConfig asks for something impossible |
+| `PipelineFailed` | The pipeline failed and no failed task was found |
+| `Cancelled` | The user cancelled the build |
+
 ### CLF filtering
 
 The CLF config controls which logs reach Loki and how they are indexed.

@@ -242,7 +242,7 @@ func testTaskRun(name string, failed bool, message string) *tektonv1.TaskRun {
 	}
 }
 
-func TestPipelineRunFailureDetail(t *testing.T) {
+func TestPipelineRunFailureMessageNamesTask(t *testing.T) {
 	const ns = "test-ns"
 
 	tests := []struct {
@@ -360,9 +360,9 @@ func TestPipelineRunFailureDetail(t *testing.T) {
 			}
 			r := &ImageBuildReconciler{APIReader: builder.Build(), Scheme: scheme}
 
-			got := r.pipelineRunFailureDetail(context.Background(), tt.pipelineRun)
+			got := r.pipelineRunFailure(context.Background(), tt.pipelineRun).message
 			if got != tt.wantPrefix {
-				t.Errorf("pipelineRunFailureDetail() = %q, want %q", got, tt.wantPrefix)
+				t.Errorf("pipelineRunFailure() message = %q, want %q", got, tt.wantPrefix)
 			}
 		})
 	}
@@ -463,6 +463,7 @@ func TestSetImageBuildConditions(t *testing.T) {
 	tests := []struct {
 		name            string
 		phase           string
+		reason          string
 		message         string
 		wantProgressing metav1.ConditionStatus
 		wantReady       metav1.ConditionStatus
@@ -471,6 +472,7 @@ func TestSetImageBuildConditions(t *testing.T) {
 		{
 			name:            "pending",
 			phase:           "Pending",
+			reason:          "Pending",
 			message:         "Waiting for resources",
 			wantProgressing: metav1.ConditionTrue,
 			wantReady:       metav1.ConditionFalse,
@@ -479,6 +481,7 @@ func TestSetImageBuildConditions(t *testing.T) {
 		{
 			name:            "uploading",
 			phase:           "Uploading",
+			reason:          "Uploading",
 			message:         "Uploading manifest",
 			wantProgressing: metav1.ConditionTrue,
 			wantReady:       metav1.ConditionFalse,
@@ -487,6 +490,7 @@ func TestSetImageBuildConditions(t *testing.T) {
 		{
 			name:            "building",
 			phase:           "Building",
+			reason:          "Building",
 			message:         "Build started",
 			wantProgressing: metav1.ConditionTrue,
 			wantReady:       metav1.ConditionFalse,
@@ -495,6 +499,7 @@ func TestSetImageBuildConditions(t *testing.T) {
 		{
 			name:            "completed",
 			phase:           "Completed",
+			reason:          "Completed",
 			message:         "Build completed successfully",
 			wantProgressing: metav1.ConditionFalse,
 			wantReady:       metav1.ConditionTrue,
@@ -503,14 +508,16 @@ func TestSetImageBuildConditions(t *testing.T) {
 		{
 			name:            "failed",
 			phase:           "Failed",
+			reason:          "PushFailed",
 			message:         "PipelineRun failed",
 			wantProgressing: metav1.ConditionFalse,
 			wantReady:       metav1.ConditionFalse,
-			wantReadyReason: "Failed",
+			wantReadyReason: "PushFailed",
 		},
 		{
 			name:            "cancelled",
 			phase:           "Cancelled",
+			reason:          "Cancelled",
 			message:         "Build cancelled by user",
 			wantProgressing: metav1.ConditionFalse,
 			wantReady:       metav1.ConditionFalse,
@@ -521,7 +528,7 @@ func TestSetImageBuildConditions(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ib := &automotivev1alpha1.ImageBuild{}
-			setImageBuildConditions(ib, tt.phase, tt.message)
+			setImageBuildConditions(ib, tt.phase, tt.reason, tt.message)
 
 			progressing := meta.FindStatusCondition(ib.Status.Conditions, automotivev1alpha1.ImageBuildConditionProgressing)
 			if progressing == nil {
@@ -554,13 +561,13 @@ func TestSetImageBuildConditions(t *testing.T) {
 func TestSetImageBuildConditionsTransition(t *testing.T) {
 	ib := &automotivev1alpha1.ImageBuild{}
 
-	setImageBuildConditions(ib, "Building", "Build started")
+	setImageBuildConditions(ib, "Building", "Building", "Build started")
 	ready := meta.FindStatusCondition(ib.Status.Conditions, automotivev1alpha1.ImageBuildConditionReady)
 	if ready.Status != metav1.ConditionFalse {
 		t.Fatalf("Ready should be False during Building, got %v", ready.Status)
 	}
 
-	setImageBuildConditions(ib, "Completed", "Build done")
+	setImageBuildConditions(ib, "Completed", "Completed", "Build done")
 	ready = meta.FindStatusCondition(ib.Status.Conditions, automotivev1alpha1.ImageBuildConditionReady)
 	if ready.Status != metav1.ConditionTrue {
 		t.Fatalf("Ready should be True after Completed, got %v", ready.Status)

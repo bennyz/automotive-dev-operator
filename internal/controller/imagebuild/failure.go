@@ -2,14 +2,18 @@ package imagebuild
 
 import (
 	"context"
+	"fmt"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
 	"unicode"
 
+	automotivev1alpha1 "github.com/centos-automotive-suite/automotive-dev-operator/api/v1alpha1"
+	"github.com/centos-automotive-suite/automotive-dev-operator/internal/common/tasks"
 	tektonv1 "github.com/tektoncd/pipeline/pkg/apis/pipeline/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 const (
@@ -35,6 +39,94 @@ var (
 	urlQuery     = regexp.MustCompile(`(://[^\s?'"]+)\?[^\s'"]+`)
 )
 
+// failureReason is why a build failed, as its conditions and
+// ado_build_failures_total report it.
+type failureReason string
+
+const (
+	reasonInvalidConfiguration  failureReason = "InvalidConfiguration"
+	reasonSourceFailed          failureReason = "SourceFailed"
+	reasonUploadTimedOut        failureReason = "UploadTimedOut"
+	reasonUploadFailed          failureReason = "UploadFailed"
+	reasonBuildCacheUnavailable failureReason = "BuildCacheUnavailable"
+	reasonBuildFailed           failureReason = "BuildFailed"
+	reasonPushFailed            failureReason = "PushFailed"
+	reasonFlashFailed           failureReason = "FlashFailed"
+	reasonOutOfMemory           failureReason = "OutOfMemory"
+	reasonTimedOut              failureReason = "TimedOut"
+	reasonPipelineFailed        failureReason = "PipelineFailed"
+)
+
+// failureReasons is every reason a build can count under in
+// ado_build_failures_total, which like ado_build_total includes cancellations.
+var failureReasons = []failureReason{
+	reasonInvalidConfiguration, reasonSourceFailed, reasonUploadTimedOut, reasonUploadFailed,
+	reasonBuildCacheUnavailable, reasonBuildFailed, reasonPushFailed, reasonFlashFailed,
+	reasonOutOfMemory, reasonTimedOut, reasonPipelineFailed, phaseCancelled,
+}
+
+// buildFailure is what a failed build reports about itself.
+type buildFailure struct {
+	reason  failureReason
+	message string
+}
+
+// pipelineTaskFailures describes the failure of each task of the build pipeline.
+var pipelineTaskFailures = map[string]buildFailure{
+	tasks.PipelineTaskBuildImage: {reasonBuildFailed, "Image build failed"},
+	pipelineTaskPushDisk:         {reasonPushFailed, "Disk image push failed"},
+	pipelineTaskPushS3:           {reasonPushFailed, "S3 upload failed"},
+	pipelineTaskFlash:            {reasonFlashFailed, "Flash failed"},
+}
+
+// pipelineRunFailure explains a failed run by its first failed task.
+func (r *ImageBuildReconciler) pipelineRunFailure(ctx context.Context, pipelineRun *tektonv1.PipelineRun) buildFailure {
+	failure := buildFailure{reasonPipelineFailed, pipelineRunFailureMessage(pipelineRun)}
+	timedOut := pipelineRun.Status.GetCondition(conditionSucceeded).GetReason() == string(tektonv1.PipelineRunReasonTimedOut)
+	for _, child := range pipelineRun.Status.ChildReferences {
+		// Read live: the cache may not show the TaskRuns of a finished run
+		// finished yet.
+		taskRun := &tektonv1.TaskRun{}
+		if err := r.APIReader.Get(ctx, types.NamespacedName{
+			Name:      child.Name,
+			Namespace: pipelineRun.Namespace,
+		}, taskRun); err != nil {
+			continue
+		}
+		if !isTaskRunCompleted(taskRun) || isTaskRunSuccessful(taskRun) {
+			continue
+		}
+		known, ok := pipelineTaskFailures[child.PipelineTaskName]
+		if !ok {
+			known = buildFailure{reasonPipelineFailed, fmt.Sprintf("Task %q failed", child.PipelineTaskName)}
+		}
+		failure = buildFailure{known.reason, r.taskFailureMessage(ctx, taskRun, known.message)}
+		if step := failedStep(taskRun); step != nil && step.Terminated.Reason == "OOMKilled" {
+			failure.reason = reasonOutOfMemory
+		}
+		timedOut = timedOut || taskRun.Status.GetCondition(conditionSucceeded).GetReason() == string(tektonv1.TaskRunReasonTimedOut)
+		break
+	}
+	if timedOut {
+		failure.reason = reasonTimedOut
+	}
+	return failure
+}
+
+func failedStep(tr *tektonv1.TaskRun) *tektonv1.StepState {
+	for i := range tr.Status.Steps {
+		if step := &tr.Status.Steps[i]; step.Terminated != nil && step.Terminated.ExitCode != 0 {
+			return step
+		}
+	}
+	return nil
+}
+
+// failBuild ends a build that did not get as far as a finished PipelineRun.
+func (r *ImageBuildReconciler) failBuild(ctx context.Context, imageBuild *automotivev1alpha1.ImageBuild, reason failureReason, message string) error {
+	return r.updateStatusFromRun(ctx, imageBuild, nil, phaseFailed, string(reason), message)
+}
+
 // taskFailureMessage says that a task failed, how Tekton saw it end, and what
 // its failed step printed last. The build outlives the pod and its log, so its
 // message is where the cause is kept.
@@ -49,16 +141,14 @@ func (r *ImageBuildReconciler) taskFailureMessage(ctx context.Context, tr *tekto
 // failedStepOutput returns the end of the failed step's log, or "" when no step
 // ran or its log is gone: a pod that timed out or was evicted takes it along.
 func (r *ImageBuildReconciler) failedStepOutput(ctx context.Context, tr *tektonv1.TaskRun) string {
-	failed := slices.IndexFunc(tr.Status.Steps, func(step tektonv1.StepState) bool {
-		return step.Terminated != nil && step.Terminated.ExitCode != 0
-	})
-	if failed < 0 {
+	step := failedStep(tr)
+	if step == nil {
 		return ""
 	}
 	ctx, cancel := context.WithTimeout(ctx, failureLogTimeout)
 	defer cancel()
 	log, err := r.Clientset.CoreV1().Pods(tr.Namespace).GetLogs(tr.Status.PodName, &corev1.PodLogOptions{
-		Container: tr.Status.Steps[failed].Container,
+		Container: step.Container,
 		TailLines: new(int64(failureLogLines)),
 	}).DoRaw(ctx)
 	if err != nil {

@@ -25,7 +25,7 @@ var gitCommitPattern = regexp.MustCompile(`^([a-f0-9]{40}|[a-f0-9]{64})$`)
 
 func (r *ImageBuildReconciler) prepareGitSource(ctx context.Context, ib *api.ImageBuild) (ctrl.Result, error) {
 	fail := func(err error) (ctrl.Result, error) {
-		return ctrl.Result{}, r.updateStatus(ctx, ib, phaseFailed, "Git source preparation failed: "+err.Error())
+		return ctrl.Result{}, r.failBuild(ctx, ib, reasonSourceFailed, "Git source preparation failed: "+err.Error())
 	}
 	if err := api.ValidateGitSourceSpec(&ib.Spec); err != nil {
 		return fail(err)
@@ -68,7 +68,7 @@ func (r *ImageBuildReconciler) prepareGitSource(ctx context.Context, ib *api.Ima
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
 	if !tr.IsSuccessful() {
-		return ctrl.Result{}, r.updateStatus(ctx, ib, phaseFailed, r.taskFailureMessage(ctx, tr, "Git source preparation failed"))
+		return ctrl.Result{}, r.failBuild(ctx, ib, reasonSourceFailed, r.taskFailureMessage(ctx, tr, "Git source preparation failed"))
 	}
 	commit, target := gitSourceResults(tr)
 	if !gitCommitPattern.MatchString(commit) || target == "" {
@@ -88,7 +88,7 @@ func (r *ImageBuildReconciler) prepareGitSource(ctx context.Context, ib *api.Ima
 func (r *ImageBuildReconciler) prepareGitSourceCheckout(ctx context.Context, ib *api.ImageBuild) (string, bool, ctrl.Result, error) {
 	if ib.Status.DiscoveredCommit != "" || ib.Status.DiscoveredTarget != "" {
 		if !gitCommitPattern.MatchString(ib.Status.DiscoveredCommit) || ib.Status.DiscoveredTarget == "" {
-			return "", false, ctrl.Result{}, r.updateStatus(ctx, ib, phaseFailed, "Git target discovery status is incomplete")
+			return "", false, ctrl.Result{}, r.failBuild(ctx, ib, reasonSourceFailed, "Git target discovery status is incomplete")
 		}
 		if ib.Spec.Architecture == "" {
 			if err := r.applyGitTargetDefaults(ctx, ib, ib.Status.DiscoveredTarget); err != nil {
@@ -122,17 +122,17 @@ func (r *ImageBuildReconciler) prepareGitSourceCheckout(ctx context.Context, ib 
 		return "", false, ctrl.Result{}, err
 	}
 	if !metav1.IsControlledBy(tr, ib) {
-		return "", false, ctrl.Result{}, r.updateStatus(ctx, ib, phaseFailed, "Git discovery TaskRun is not owned by this build")
+		return "", false, ctrl.Result{}, r.failBuild(ctx, ib, reasonSourceFailed, "Git discovery TaskRun is not owned by this build")
 	}
 	if !tr.IsDone() {
 		return "", false, ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
 	if !tr.IsSuccessful() {
-		return "", false, ctrl.Result{}, r.updateStatus(ctx, ib, phaseFailed, r.taskFailureMessage(ctx, tr, "Git target discovery failed"))
+		return "", false, ctrl.Result{}, r.failBuild(ctx, ib, reasonSourceFailed, r.taskFailureMessage(ctx, tr, "Git target discovery failed"))
 	}
 	commit, target := gitSourceResults(tr)
 	if !gitCommitPattern.MatchString(commit) || target == "" {
-		return "", false, ctrl.Result{}, r.updateStatus(ctx, ib, phaseFailed, "Git target discovery returned incomplete results")
+		return "", false, ctrl.Result{}, r.failBuild(ctx, ib, reasonSourceFailed, "Git target discovery returned incomplete results")
 	}
 	if err := r.updateStatus(ctx, ib, api.ImageBuildPhasePending, "Git target discovered", func(fresh *api.ImageBuild) {
 		fresh.Status.DiscoveredCommit = commit
@@ -227,7 +227,7 @@ func (r *ImageBuildReconciler) startGitSourceDiscovery(ctx context.Context, ib *
 	}
 	config, err := r.gitSourceConfig(ctx, ib)
 	if err != nil {
-		return ctrl.Result{}, r.updateStatus(ctx, ib, phaseFailed, "Git target discovery failed: "+err.Error())
+		return ctrl.Result{}, r.failBuild(ctx, ib, reasonSourceFailed, "Git target discovery failed: "+err.Error())
 	}
 	podTemplate, err := r.gitSourcePodTemplate(ctx, ib, config)
 	if err != nil {
@@ -275,12 +275,12 @@ func (r *ImageBuildReconciler) validateGitSourceCredentials(ctx context.Context,
 	secret := &corev1.Secret{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: ib.Namespace, Name: source.CredentialsSecretRef}, secret); err != nil {
 		if errors.IsNotFound(err) {
-			return false, r.updateStatus(ctx, ib, phaseFailed, "Git credentials Secret is unavailable: "+err.Error())
+			return false, r.failBuild(ctx, ib, reasonSourceFailed, "Git credentials Secret is unavailable: "+err.Error())
 		}
 		return false, err
 	}
 	if err := api.ValidateGitCredentialsSecret(source, secret); err != nil {
-		return false, r.updateStatus(ctx, ib, phaseFailed, err.Error())
+		return false, r.failBuild(ctx, ib, reasonSourceFailed, err.Error())
 	}
 	return true, nil
 }
@@ -293,7 +293,7 @@ func (r *ImageBuildReconciler) startGitSource(ctx context.Context, ib *api.Image
 	}
 	config, configErr := r.gitSourceConfig(ctx, ib)
 	if configErr != nil {
-		return ctrl.Result{}, r.updateStatus(ctx, ib, phaseFailed, "Git source preparation failed: "+configErr.Error())
+		return ctrl.Result{}, r.failBuild(ctx, ib, reasonSourceFailed, "Git source preparation failed: "+configErr.Error())
 	}
 	pvc, pvcErr := r.getOrCreateWorkspacePVC(ctx, ib)
 	if pvcErr != nil {

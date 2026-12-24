@@ -461,7 +461,7 @@ func (r *ImageBuildReconciler) handleInitialState(
 
 	log := r.buildLogger(imageBuild)
 	if validationErr := validateSecureExport(imageBuild); validationErr != nil {
-		if err := r.updateStatus(ctx, imageBuild, phaseFailed, validationErr.Error()); err != nil {
+		if err := r.failBuild(ctx, imageBuild, reasonInvalidConfiguration, validationErr.Error()); err != nil {
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{}, nil
@@ -520,7 +520,7 @@ func (r *ImageBuildReconciler) handleUploadingState(
 			log.Error(err, "Failed to shutdown upload pod during timeout cleanup")
 		}
 		timeoutMinutes := int(uploadTimeout.Minutes())
-		if err := r.updateStatus(ctx, imageBuild, phaseFailed,
+		if err := r.failBuild(ctx, imageBuild, reasonUploadTimedOut,
 			fmt.Sprintf("Upload timed out: file uploads were not completed within %d minutes", timeoutMinutes)); err != nil {
 			log.Error(err, "Failed to update status to Failed")
 			return ctrl.Result{}, err
@@ -612,7 +612,7 @@ func (r *ImageBuildReconciler) handleWorkspaceHydrateError(
 	if shutdownErr := r.shutdownUploadPod(ctx, imageBuild); shutdownErr != nil {
 		log.Error(shutdownErr, "Failed to shutdown upload pod after hydrate failure")
 	}
-	if statusErr := r.updateStatus(ctx, imageBuild, phaseFailed,
+	if statusErr := r.failBuild(ctx, imageBuild, reasonUploadFailed,
 		fmt.Sprintf("Workspace file hydrate failed: %v", err)); statusErr != nil {
 		log.Error(statusErr, "Failed to update status to Failed")
 		return ctrl.Result{}, statusErr
@@ -1079,7 +1079,7 @@ func (r *ImageBuildReconciler) finishBuild(
 	run *tektonv1.PipelineRun,
 	phase string,
 ) error {
-	var message string
+	reason, message := phase, ""
 	switch phase {
 	case phaseCompleted:
 		message = "Build completed successfully"
@@ -1087,11 +1087,12 @@ func (r *ImageBuildReconciler) finishBuild(
 			message = "Build and flash completed successfully"
 		}
 	case phaseFailed:
-		message = r.pipelineRunFailureDetail(ctx, run)
+		failure := r.pipelineRunFailure(ctx, run)
+		reason, message = string(failure.reason), failure.message
 	case phaseCancelled:
 		message = "Build cancelled by user"
 	}
-	if err := r.updateStatusFromRun(ctx, imageBuild, run, phase, message); err != nil {
+	if err := r.updateStatusFromRun(ctx, imageBuild, run, phase, reason, message); err != nil {
 		return err
 	}
 
@@ -1109,7 +1110,7 @@ func (r *ImageBuildReconciler) failOnTerminalConfig(ctx context.Context, imageBu
 		return false, nil
 	}
 	msg := strings.TrimSuffix(err.Error(), ": "+errTerminalConfig.Error())
-	return true, r.updateStatus(ctx, imageBuild, phaseFailed, msg)
+	return true, r.failBuild(ctx, imageBuild, reasonInvalidConfiguration, msg)
 }
 
 func (r *ImageBuildReconciler) startNewBuild(
@@ -1479,35 +1480,6 @@ func pipelineRunFailureMessage(pipelineRun *tektonv1.PipelineRun) string {
 	return "Build failed"
 }
 
-// pipelineTaskLabel maps pipeline task names to user-friendly labels for error messages.
-var pipelineTaskLabel = map[string]string{
-	tasks.PipelineTaskBuildImage: "Image build failed",
-	"push-disk-artifact":         "Disk image push failed",
-	"flash-image":                "Flash failed",
-}
-
-func (r *ImageBuildReconciler) pipelineRunFailureDetail(ctx context.Context, pipelineRun *tektonv1.PipelineRun) string {
-	for _, child := range pipelineRun.Status.ChildReferences {
-		// Read live: the cache may not show the TaskRuns of a finished run
-		// finished yet.
-		taskRun := &tektonv1.TaskRun{}
-		if err := r.APIReader.Get(ctx, types.NamespacedName{
-			Name:      child.Name,
-			Namespace: pipelineRun.Namespace,
-		}, taskRun); err != nil {
-			continue
-		}
-		if isTaskRunCompleted(taskRun) && !isTaskRunSuccessful(taskRun) {
-			label := pipelineTaskLabel[child.PipelineTaskName]
-			if label == "" {
-				label = fmt.Sprintf("Task %q failed", child.PipelineTaskName)
-			}
-			return r.taskFailureMessage(ctx, taskRun, label)
-		}
-	}
-	return pipelineRunFailureMessage(pipelineRun)
-}
-
 func taskRunFailureMessage(taskRun *tektonv1.TaskRun, fallback string) string {
 	for _, condition := range taskRun.Status.Conditions {
 		if condition.Type == conditionSucceeded && condition.Status != corev1.ConditionTrue && condition.Message != "" {
@@ -1564,6 +1536,9 @@ func recordBuildMetrics(imageBuild *automotivev1alpha1.ImageBuild, pipelineRun *
 	labels := buildMetricLabels(imageBuild, status)
 
 	BuildTotal.WithLabelValues(labels...).Inc()
+	if status == buildStatusFailure {
+		BuildFailures.WithLabelValues(mode, target, buildFailureReason(imageBuild)).Inc()
+	}
 
 	// Record wall-clock duration from CR timestamps
 	start := imageBuild.Status.StartTime
@@ -1957,16 +1932,17 @@ func (r *ImageBuildReconciler) updateStatus(
 	phase, message string,
 	mutations ...func(*automotivev1alpha1.ImageBuild),
 ) error {
-	return r.updateStatusFromRun(ctx, imageBuild, nil, phase, message, mutations...)
+	return r.updateStatusFromRun(ctx, imageBuild, nil, phase, phase, message, mutations...)
 }
 
 // updateStatusFromRun is updateStatus for a build whose run has finished: a
-// terminal status also records what run produced.
+// terminal status also records what run produced. The conditions carry reason,
+// which is the phase itself unless the build failed.
 func (r *ImageBuildReconciler) updateStatusFromRun(
 	ctx context.Context,
 	imageBuild *automotivev1alpha1.ImageBuild,
 	run *tektonv1.PipelineRun,
-	phase, message string,
+	phase, reason, message string,
 	mutations ...func(*automotivev1alpha1.ImageBuild),
 ) error {
 	fresh := &automotivev1alpha1.ImageBuild{}
@@ -2011,7 +1987,7 @@ func (r *ImageBuildReconciler) updateStatusFromRun(
 		fresh.Status.CompletionTime = &now
 	}
 
-	setImageBuildConditions(fresh, phase, message)
+	setImageBuildConditions(fresh, phase, reason, message)
 
 	if err := r.Status().Patch(ctx, fresh, patch); err != nil {
 		return err
@@ -2143,7 +2119,7 @@ func eventTypeForPhase(phase string) string {
 	return corev1.EventTypeNormal
 }
 
-func setImageBuildConditions(imageBuild *automotivev1alpha1.ImageBuild, phase, message string) {
+func setImageBuildConditions(imageBuild *automotivev1alpha1.ImageBuild, phase, reason, message string) {
 	switch phase {
 	case phaseCompleted:
 		meta.SetStatusCondition(&imageBuild.Status.Conditions, metav1.Condition{
@@ -2162,26 +2138,26 @@ func setImageBuildConditions(imageBuild *automotivev1alpha1.ImageBuild, phase, m
 		meta.SetStatusCondition(&imageBuild.Status.Conditions, metav1.Condition{
 			Type:    automotivev1alpha1.ImageBuildConditionProgressing,
 			Status:  metav1.ConditionFalse,
-			Reason:  phase,
+			Reason:  reason,
 			Message: message,
 		})
 		meta.SetStatusCondition(&imageBuild.Status.Conditions, metav1.Condition{
 			Type:    automotivev1alpha1.ImageBuildConditionReady,
 			Status:  metav1.ConditionFalse,
-			Reason:  phase,
+			Reason:  reason,
 			Message: message,
 		})
 	default:
 		meta.SetStatusCondition(&imageBuild.Status.Conditions, metav1.Condition{
 			Type:    automotivev1alpha1.ImageBuildConditionProgressing,
 			Status:  metav1.ConditionTrue,
-			Reason:  phase,
+			Reason:  reason,
 			Message: message,
 		})
 		meta.SetStatusCondition(&imageBuild.Status.Conditions, metav1.Condition{
 			Type:    automotivev1alpha1.ImageBuildConditionReady,
 			Status:  metav1.ConditionFalse,
-			Reason:  phase,
+			Reason:  reason,
 			Message: message,
 		})
 	}

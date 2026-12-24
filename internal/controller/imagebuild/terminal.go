@@ -21,6 +21,7 @@ import (
 
 const (
 	pipelineTaskPushDisk = "push-disk-artifact"
+	pipelineTaskPushS3   = "push-disk-artifact-s3"
 	pipelineTaskFlash    = "flash-image"
 )
 
@@ -56,7 +57,7 @@ func observeTask(status *api.ImageBuildStatus, tr *tekton.TaskRun, stage string)
 		}
 	case pipelineTaskPushDisk:
 		addArtifact(status, "disk", terminal.TaskResult(tr, "IMAGE_URL"), terminal.TaskResult(tr, "IMAGE_DIGEST"))
-	case "push-disk-artifact-s3":
+	case pipelineTaskPushS3:
 		addArtifact(status, "s3", terminal.TaskResult(tr, "S3_URL"), "")
 	case pipelineTaskFlash:
 		phase, message := terminal.TaskPhase(tr)
