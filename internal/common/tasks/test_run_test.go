@@ -14,6 +14,7 @@ import (
 
 	api "github.com/centos-automotive-suite/automotive-dev-operator/api/v1alpha1"
 	tektonv1 "github.com/tektoncd/pipeline/pkg/apis/pipeline/v1"
+	corev1 "k8s.io/api/core/v1"
 )
 
 // fakeJmp stands in for jmp. Each jmp get leases prints the next line of
@@ -423,6 +424,9 @@ func TestGenerateTestRunTaskRunSpec(t *testing.T) {
 			}
 			for _, step := range spec.TaskSpec.Steps {
 				steps = append(steps, step.Name)
+				if step.Name == TestRunStepFlash && !slices.Contains(step.Env, corev1.EnvVar{Name: "RESULTS_ERROR_PATH", Value: "$(results.error.path)"}) {
+					t.Error("the flash step cannot say why it failed")
+				}
 				for _, mount := range step.VolumeMounts {
 					if !volumes[mount.Name] {
 						t.Errorf("step %s mounts volume %s, which the Task lacks", step.Name, mount.Name)

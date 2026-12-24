@@ -151,6 +151,7 @@ func GenerateTestRunTaskRunSpec(plan TestRunPlan, buildConfig *BuildConfig) tekt
 	}
 	task.Steps = append(task.Steps, plan.step(TestRunStepLease))
 	if !plan.Spec.SkipFlash {
+		flash.Env = append(flash.Env, corev1.EnvVar{Name: "RESULTS_ERROR_PATH", Value: "$(results." + TestRunResultError + ".path)"})
 		task.Steps = append(task.Steps, flash)
 		timeout += flash.Timeout.Duration
 	}
@@ -210,7 +211,7 @@ func GenerateTestRunReleaseSpec(plan TestRunPlan) tektonv1.TaskRunSpec {
 
 // testRunPodTemplate keeps the Kubernetes API token out of the pod. The
 // controller follows a run by its steps, so flash_image.sh's progress updates,
-// which need the token, are not missed.
+// which need the token and are skipped without it, are not missed.
 func testRunPodTemplate() *pod.Template {
 	return &pod.Template{AutomountServiceAccountToken: new(false)}
 }
