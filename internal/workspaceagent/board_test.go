@@ -23,8 +23,15 @@ import (
 // TestMain lets the tests' runs start this binary the way they start the
 // agent's in a workspace.
 func TestMain(m *testing.M) {
-	if len(os.Args) > 1 && os.Args[1] == "board" {
+	switch {
+	case len(os.Args) > 1 && os.Args[1] == "board":
 		os.Exit(Board(os.Args[2:]))
+	case len(os.Args) > 1 && os.Args[1] == "lease":
+		if err := Lease(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "workspace-agent:", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
 	}
 	os.Exit(m.Run())
 }
@@ -42,7 +49,9 @@ func brackets(args ...string) string { return "[" + strings.Join(args, "][") + "
 // fakeBoard is a directory of stand-ins for the tools that reach a board,
 // which run in it and are first on PATH:
 //   - jmp appends its arguments to jmp.calls. Asked to switch power, it runs
-//     the script power. Otherwise it is a tunnel, with a port of its own: it
+//     the script power, and asked for the lease or to extend it, the script
+//     lease, which prints the lease setLease made: it lasts three hours from
+//     now by default. Otherwise it is a tunnel, with a port of its own: it
 //     starts a child, appends its PID and the child's to jmp.tunnels, prints
 //     its address and stays up.
 //   - ssh runs the script login for a login check. A session prints ssh's
@@ -59,7 +68,7 @@ func newFakeBoard(t *testing.T) fakeBoard {
 	t.Helper()
 	b := fakeBoard{t, t.TempDir()}
 	b.script("jmp", `echo "$*" >> jmp.calls
-case "$*" in *'-- j power on') exec ./power ;; esac
+case "$*" in *'-- j power on') exec ./power ;; 'get leases '*|'extend lease '*) exec ./lease ;; esac
 sleep 60 &
 echo "$$ $!" >> jmp.tunnels
 echo "127.0.0.1:$((41000 + $(wc -l < jmp.tunnels)))"
@@ -74,6 +83,8 @@ exec /bin/sh -c "$last"`)
 	b.script("rsync", `printf '[%s]' "$@"; echo`)
 	b.script("sshpass", "exec ./password")
 	b.script("power", "touch power.on")
+	b.script("lease", "cat lease.json")
+	b.setLease(fakeLease{lasts: 3 * time.Hour, begun: time.Now()})
 	b.script("login", "exit 0")
 	b.script("session", "exit 0")
 	b.script("password", "exit 5")
@@ -209,7 +220,7 @@ func boardRun(t *testing.T, a *Agent, stateDir, id, command string) (Run, string
 func TestBoardDeployRsyncsEachArtifactThroughTheTunnel(t *testing.T) {
 	board := newFakeBoard(t)
 	a, stateDir := newBoardAgent(t)
-	run, output := boardRun(t, a, stateDir, "deploy-1", BoardDeploy("lease-1", []buildcontract.ArtifactMapping{
+	run, output := boardRun(t, a, stateDir, "deploy-1", BoardDeploy("dev", "lease-1", []buildcontract.ArtifactMapping{
 		{Src: "/workspace/src/my app", Dest: "/usr/local/bin/$(x)"}, {Src: "-b:c", Dest: "it's"},
 	}))
 	ssh := fakeSSH("41001")
@@ -229,7 +240,7 @@ func TestBoardDeployStopsAtTheFirstRsyncThatFails(t *testing.T) {
 	board := newFakeBoard(t)
 	board.script("rsync", "exit 23")
 	a, stateDir := newBoardAgent(t)
-	run, output := boardRun(t, a, stateDir, "deploy-1", BoardDeploy("lease-1", []buildcontract.ArtifactMapping{{Src: "/a", Dest: "/a"}, {Src: "/b", Dest: "/b"}}))
+	run, output := boardRun(t, a, stateDir, "deploy-1", BoardDeploy("dev", "lease-1", []buildcontract.ArtifactMapping{{Src: "/a", Dest: "/a"}, {Src: "/b", Dest: "/b"}}))
 	if run.ExitCode == nil || *run.ExitCode != 23 {
 		t.Errorf("run = %+v, want rsync's exit code 23", run)
 	}
@@ -267,7 +278,7 @@ func TestBoardRunsShareOneTunnel(t *testing.T) {
 			t.Errorf("run = %+v\n%s", run, readAll(t, a, id))
 		}
 	}
-	boardRun(t, a, stateDir, "deploy-1", BoardDeploy("lease-1", []buildcontract.ArtifactMapping{{Src: "/a", Dest: "/a"}}))
+	boardRun(t, a, stateDir, "deploy-1", BoardDeploy("dev", "lease-1", []buildcontract.ArtifactMapping{{Src: "/a", Dest: "/a"}}))
 	board.keptTunnel()
 }
 
@@ -364,7 +375,7 @@ func TestBoardThatRefusesTheKeyIsGivenIt(t *testing.T) {
 	fake.script("sshpass", `echo "$*" > sshpass.args; cat >> authorized_keys`)
 	_, stateDir := newBoardAgent(t)
 	b, log := testBoard(t, stateDir)
-	ssh, err := b.connect(t.Context())
+	ssh, _, err := b.connect(t.Context())
 	if err != nil || log.String() != "SSH key injected\n" {
 		t.Fatalf("connect: %v\n%s", err, log)
 	}
@@ -388,7 +399,7 @@ func TestBoardThatNeverAnswersCostsItsTunnel(t *testing.T) {
 	_, stateDir := newBoardAgent(t)
 	b, _ := testBoard(t, stateDir)
 	b.wait = time.Second
-	_, err := b.connect(t.Context())
+	_, _, err := b.connect(t.Context())
 	if err == nil || !strings.Contains(err.Error(), "timed out waiting for SSH") || !strings.Contains(err.Error(), "Connection refused") {
 		t.Fatalf("err = %v, want a timeout with ssh's reason", err)
 	}
@@ -399,7 +410,7 @@ func TestBoardThatNeverAnswersCostsItsTunnel(t *testing.T) {
 	waitGone(t, tunnels[0])
 
 	fake.script("login", "exit 0")
-	if ssh, err := b.connect(t.Context()); err != nil || !slices.Contains(ssh, "41002") {
+	if ssh, _, err := b.connect(t.Context()); err != nil || !slices.Contains(ssh, "41002") {
 		t.Errorf("connect after that: %q, %v", ssh, err)
 	}
 }
@@ -415,7 +426,7 @@ case " $* " in *' -O stop '*) touch stopped; exit 0 ;; esac
 	b, _ := testBoard(t, stateDir)
 	b.check = 200 * time.Millisecond
 	started := time.Now()
-	if _, err := b.connect(t.Context()); err != nil {
+	if _, _, err := b.connect(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if elapsed := time.Since(started); elapsed > 30*time.Second {
@@ -436,7 +447,7 @@ echo 'Error: lease lease-1 has already ended' >&2; exit 1`)
 	_, stateDir := newBoardAgent(t)
 	b, _ := testBoard(t, stateDir)
 	started := time.Now()
-	_, err := b.connect(t.Context())
+	_, _, err := b.connect(t.Context())
 	want := "the tunnel to the board exited with code 1\nError: lease lease-1 has already ended"
 	if err == nil || err.Error() != want {
 		t.Fatalf("err = %v, want %q", err, want)
@@ -453,8 +464,9 @@ func TestBoardRefusesArgumentsTheBuildAPIDoesNotSend(t *testing.T) {
 		{"shell"},
 		{"shell", "--lease", "lease-1", "extra"},
 		{"command", "--lease", "lease-1"},
-		{"deploy", "--lease", "lease-1"},
-		{"deploy", "--lease", "lease-1", "/a"},
+		{"deploy", "--lease", "lease-1", "--workspace", "dev"},
+		{"deploy", "--lease", "lease-1", "--workspace", "dev", "/a"},
+		{"deploy", "--lease", "lease-1", "/a", "/a"},
 	} {
 		if code := Board(args); code != 1 {
 			t.Errorf("Board(%q) = %d, want 1", args, code)

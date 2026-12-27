@@ -93,6 +93,7 @@ func runTestServer(t *testing.T, agentURL, owner string, stopped bool) (*APIServ
 	router.POST("/v1/workspaces/:name/deploy", a.wrapNamedHandler("deploy", a.deployWorkspace))
 	router.POST("/v1/workspaces/:name/board", a.wrapNamedHandler("board command", a.boardCommandWorkspace))
 	router.GET("/v1/workspaces/:name/board", a.wrapNamedHandler("board shell", a.boardShellWorkspace))
+	router.POST("/v1/workspaces/:name/lease/extend", a.wrapNamedHandler("extend lease", a.extendWorkspaceLease))
 	router.GET("/v1/workspaces/:name/shell", a.wrapNamedHandler("shell", a.shellWorkspace))
 	return a, router
 }

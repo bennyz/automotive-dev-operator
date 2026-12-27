@@ -57,6 +57,9 @@ type openTunnel struct {
 	lease   string
 	port    string
 	process *tunnelProcess
+	// leaseEnds is when the lease ends, as far as a run has found out: an
+	// extended lease ends later. It is zero until one has.
+	leaseEnds time.Time
 }
 
 func (noTunnel) isTunnelState()   {}
@@ -102,6 +105,21 @@ func (t *Tunnel) drop(id int) {
 		if state.id == id {
 			state.process.stop()
 			t.state = noTunnel{}
+		}
+	case noTunnel:
+	}
+}
+
+// setLeaseEnds keeps when the lease of tunnel id ends, unless the tunnel has
+// been replaced since.
+func (t *Tunnel) setLeaseEnds(id int, ends time.Time) {
+	t.turn <- struct{}{}
+	defer func() { <-t.turn }()
+	switch state := t.state.(type) {
+	case openTunnel:
+		if state.id == id {
+			state.leaseEnds = ends
+			t.state = state
 		}
 	case noTunnel:
 	}
@@ -239,11 +257,13 @@ func ListenTunnel(stateDir string) (net.Listener, error) {
 
 // tunnelMessage is a line of the answer to POST /tunnel. The first names the
 // open tunnel. The answer goes on for as long as the run listens, and the
-// second line says why the tunnel ended, if it does.
+// second line says why the tunnel ended, if it does. A run that finds out when
+// the lease ends sends the first line back with that, as PUT /tunnel.
 type tunnelMessage struct {
-	ID    int    `json:"id,omitempty"`
-	Port  string `json:"port,omitempty"`
-	Ended string `json:"ended,omitempty"`
+	ID        int       `json:"id,omitempty"`
+	Port      string    `json:"port,omitempty"`
+	LeaseEnds time.Time `json:"leaseEnds,omitzero"`
+	Ended     string    `json:"ended,omitempty"`
 }
 
 // Handler serves the tunnel to the agent's runs, on ListenTunnel's socket.
@@ -255,13 +275,22 @@ func (t *Tunnel) Handler() http.Handler {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, tunnelMessage{ID: open.id, Port: open.port})
+		writeJSON(w, http.StatusOK, tunnelMessage{ID: open.id, Port: open.port, LeaseEnds: open.leaseEnds})
 		_ = http.NewResponseController(w).Flush()
 		select {
 		case <-open.process.ended:
 			_ = json.NewEncoder(w).Encode(tunnelMessage{Ended: open.process.err.Error()})
 		case <-r.Context().Done():
 		}
+	})
+	mux.HandleFunc("PUT /tunnel", func(w http.ResponseWriter, r *http.Request) {
+		var known tunnelMessage
+		if err := json.NewDecoder(r.Body).Decode(&known); err != nil {
+			writeError(w, apiError(http.StatusBadRequest, "invalid JSON request"))
+			return
+		}
+		t.setLeaseEnds(known.ID, known.LeaseEnds)
+		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("DELETE /tunnel/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id, err := strconv.Atoi(r.PathValue("id"))

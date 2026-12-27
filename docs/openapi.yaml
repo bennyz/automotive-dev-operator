@@ -327,6 +327,57 @@ paths:
           description: The workspace agent could not be reached; retry with the same ID
         "503":
           description: Could not read operator limits or reserve workspace activity; retry with the same ID
+  /v1/workspaces/{name}/lease/extend:
+    parameters:
+      - in: path
+        name: name
+        required: true
+        schema:
+          type: string
+    post:
+      operationId: extendWorkspaceLease
+      summary: Move the end of the workspace's Jumpstarter lease later
+      description: |
+        Requires workspace ownership, a running workspace and a Jumpstarter
+        lease on the workspace. Starts a durable workspace run, followed like
+        any other, that makes the lease end bySeconds later than it would have
+        and prints when it now ends. The run fails and leaves the lease as it
+        is when the lease has ended. A workspace runs one extend at a time. An
+        optional client ID makes retries idempotent, as for
+        createWorkspaceRun.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkspaceLeaseExtendRequest'
+      responses:
+        "202":
+          description: Run accepted, or the existing run for an idempotent retry
+          headers:
+            Location:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkspaceRun'
+        "400":
+          description: Invalid bySeconds, ID or request body, or no Jumpstarter lease associated with the workspace
+        "401":
+          description: Authentication required
+        "404":
+          description: Workspace not found or owned by another user
+        "409":
+          description: Workspace is not running, another extend is running, or ID belongs to another command
+        "410":
+          description: Run ID was deleted or expired; use a new ID for a new extend
+        "422":
+          description: Unreadable run record
+        "502":
+          description: The workspace agent could not be reached; retry with the same ID
+        "503":
+          description: Could not read operator limits or reserve workspace activity; retry with the same ID
   /v1/workspaces/{name}/runs:
     parameters:
       - in: path
@@ -634,6 +685,19 @@ components:
           type: string
           minLength: 1
           description: Shell command for the board's shell, containing no NUL
+    WorkspaceLeaseExtendRequest:
+      type: object
+      required: [bySeconds]
+      properties:
+        id:
+          type: string
+          pattern: '^[a-z0-9][a-z0-9-]{0,63}$'
+          description: Optional single-use idempotency ID; generated when omitted. Reuse only to retry the same extend.
+        bySeconds:
+          type: integer
+          format: int64
+          minimum: 1
+          description: How many seconds later the lease ends
     WorkspaceRun:
       type: object
       required: [id, command, status, startedAt, logBytes, logStartOffset, logTruncated, logsEvicted, timeoutSeconds]

@@ -50,6 +50,7 @@ func (a *APIServer) registerWorkspaceRoutes(v1 *gin.RouterGroup) {
 		workspaceGroup.POST("/:name/board", a.wrapNamedHandler("board command workspace", a.boardCommandWorkspace))
 		workspaceGroup.GET("/:name/board", a.wrapNamedHandler("board shell workspace", a.boardShellWorkspace))
 		workspaceGroup.PUT("/:name/lease", a.handleSetWorkspaceLease)
+		workspaceGroup.POST("/:name/lease/extend", a.wrapNamedHandler("extend workspace lease", a.extendWorkspaceLease))
 	}
 }
 
@@ -577,7 +578,7 @@ func (a *APIServer) deployWorkspace(c *gin.Context, name string) {
 	if !ok {
 		return
 	}
-	command := workspaceagent.BoardDeploy(ws.Spec.LeaseID, req.Artifacts)
+	command := workspaceagent.BoardDeploy(name, ws.Spec.LeaseID, req.Artifacts)
 	if len(command) > buildcontract.MaxWorkspaceRunCommandBytes {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "too many artifacts to deploy at once"})
 		return
@@ -617,6 +618,36 @@ func (a *APIServer) boardCommandWorkspace(c *gin.Context, name string) {
 		return
 	}
 	a.startWorkspaceRun(c, name, ws, agent, workspaceagent.CreateRequest{ID: req.ID, Command: command}, 0)
+}
+
+// extendWorkspaceLease moves the end of the workspace's lease later as a
+// workspace run.
+func (a *APIServer) extendWorkspaceLease(c *gin.Context, name string) {
+	var req buildcontract.WorkspaceLeaseExtendRequest
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxRunRequestBytes)
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON request: " + err.Error()})
+		return
+	}
+	if req.BySeconds <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "bySeconds must be positive"})
+		return
+	}
+	if req.ID == "" {
+		req.ID = uuid.NewString()
+	}
+	if !workspaceagent.ValidID(req.ID) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid run ID"})
+		return
+	}
+	ws, agent, ok := a.leasedWorkspaceAgent(c, name)
+	if !ok {
+		return
+	}
+	// One extend at a time: two would both read the old duration, and one
+	// extension would be lost.
+	a.startWorkspaceRun(c, name, ws, agent, workspaceagent.CreateRequest{ID: req.ID, Command: workspaceagent.LeaseExtend(ws.Spec.LeaseID, req.BySeconds),
+		Options: workspaceagent.Options{Exclusive: "lease extend"}}, 0)
 }
 
 // leasedWorkspaceAgent is runningWorkspaceAgent for a workspace with a

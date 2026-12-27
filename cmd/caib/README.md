@@ -1146,7 +1146,7 @@ caib workspace shell <name>
 
 Deploy artifacts from the workspace to a board via the workspace's Jumpstarter lease. Uses rsync for delta transfer.
 
-The deploy is a workspace run: it rsyncs each artifact over SSH, printing each rsync command as it runs, and stops at the first rsync that fails, exiting with its exit code. The workspace reaches the board through a Jumpstarter tunnel, which it opens on first use and keeps for later deploys and board commands. A board that does not answer is powered on first, as one is after a flash. The deploy exits with 1 if the tunnel stops or SSH is not ready about a minute later, before any rsync runs. A workspace runs one deploy at a time; a second deploy is refused while one is running. Interrupting the CLI detaches from it; reattach with `caib workspace exec <name> --run <id>` or stop it with `caib workspace run cancel <name> <id>`.
+The deploy is a workspace run: it rsyncs each artifact over SSH, printing each rsync command as it runs, and stops at the first rsync that fails, exiting with its exit code. The workspace reaches the board through a Jumpstarter tunnel, which it opens on first use and keeps for later deploys and board commands. A board that does not answer is powered on first, as one is after a flash. The deploy exits with 1 if the tunnel stops or SSH is not ready about a minute later, before any rsync runs. It warns when the lease ends within 15 minutes and names the command that extends it. A workspace runs one deploy at a time; a second deploy is refused while one is running. Interrupting the CLI detaches from it; reattach with `caib workspace exec <name> --run <id>` or stop it with `caib workspace run cancel <name> <id>`.
 
 ```bash
 caib workspace deploy <name> --artifact <src:dest> [--artifact ...]
@@ -1183,6 +1183,21 @@ caib workspace board my-app -- systemctl restart app
 
 # Open a shell on the board
 caib workspace board my-app
+```
+
+### workspace lease extend
+
+Move the end of the workspace's Jumpstarter lease later by `--by`, such as `30m` or `2h`, and print when the lease now ends. The extend is a workspace run, like a deploy. It fails and leaves the lease as it is when the lease has ended. A workspace runs one extend at a time.
+
+```bash
+caib workspace lease extend <name> --by <duration>
+```
+
+**Example:**
+
+```bash
+# Keep the board for two more hours
+caib workspace lease extend my-app --by 2h
 ```
 
 ## Container Commands

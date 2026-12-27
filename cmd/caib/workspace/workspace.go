@@ -116,6 +116,7 @@ Examples:
 		newShellCmd(),
 		newDeployCmd(),
 		newBoardCmd(),
+		newLeaseCmd(),
 	)
 
 	return cmd

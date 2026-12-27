@@ -29,14 +29,15 @@ const (
 
 var errBoardUsage = errors.New(`usage: workspace-agent board deploy|command|shell [--state-dir DIR] --lease LEASE -- [args]
 
-  deploy SRC DEST ...  copy files from the workspace to the board
+  deploy SRC DEST ...  copy files from the workspace to the board, and warn
+                       when the lease ends soon; needs --workspace NAME
   command COMMAND      run a command in the board's shell
   shell                open a session on the board in this terminal`)
 
 // BoardDeploy returns the command of a run that copies artifacts to the board
-// that lease is for.
-func BoardDeploy(lease string, artifacts []buildcontract.ArtifactMapping) string {
-	args := boardArgs("deploy", lease)
+// that lease is for, and names workspace when it says how to extend the lease.
+func BoardDeploy(workspace, lease string, artifacts []buildcontract.ArtifactMapping) string {
+	args := boardArgs("deploy", lease, "--workspace", workspace)
 	for _, artifact := range artifacts {
 		args = append(args, artifact.Src, artifact.Dest)
 	}
@@ -56,8 +57,8 @@ func BoardShell(lease string) string {
 	return buildcontract.ShellCommand(boardArgs("shell", lease)...)
 }
 
-func boardArgs(action, lease string) []string {
-	return []string{Binary, "board", action, "--lease", lease, "--"}
+func boardArgs(action, lease string, flags ...string) []string {
+	return slices.Concat([]string{Binary, "board", action, "--lease", lease}, flags, []string{"--"})
 }
 
 // Board is the agent's board subcommand: what a run with one of the commands
@@ -80,6 +81,7 @@ func runBoard(args []string) (int, error) {
 	flags := flag.NewFlagSet(action, flag.ContinueOnError)
 	stateDir := flags.String("state-dir", StateDir, "state directory of the agent that keeps the tunnel")
 	lease := flags.String("lease", "", "Jumpstarter lease for the board")
+	workspace := flags.String("workspace", "", "name of the workspace, for a deploy's advice")
 	if err := flags.Parse(args[1:]); err != nil {
 		return 0, err
 	}
@@ -87,10 +89,10 @@ func runBoard(args []string) (int, error) {
 		return 0, errBoardUsage
 	}
 	args = flags.Args()
-	b := &board{agent: tunnelClient(*stateDir), lease: *lease, key: "/workspace/.ssh/id_ed25519", wait: boardWait, check: checkWait, log: os.Stdout}
+	b := &board{agent: tunnelClient(*stateDir), lease: *lease, workspace: *workspace, key: "/workspace/.ssh/id_ed25519", wait: boardWait, check: checkWait, log: os.Stdout}
 	ctx := context.Background()
 	switch {
-	case action == "deploy" && len(args) > 0 && len(args)%2 == 0:
+	case action == "deploy" && *workspace != "" && len(args) > 0 && len(args)%2 == 0:
 		return b.deploy(ctx, args)
 	case action == "command" && len(args) == 1:
 		return 0, b.ssh(ctx, boardLogin, args[0])
@@ -103,8 +105,8 @@ func runBoard(args []string) (int, error) {
 
 // board is the workspace's board as a run reaches it.
 type board struct {
-	agent *Client
-	lease string
+	agent            *Client
+	lease, workspace string
 	// key is the workspace's SSH key. Its public half is next to it.
 	key         string
 	wait, check time.Duration
@@ -114,9 +116,13 @@ type board struct {
 // deploy copies each source in artifacts to the destination after it, and
 // returns the exit code of the first rsync that fails.
 func (b *board) deploy(ctx context.Context, artifacts []string) (int, error) {
-	ssh, err := b.connect(ctx)
+	ssh, tunnel, err := b.connect(ctx)
 	if err != nil {
 		return 0, err
+	}
+	if err := b.warnLeaseEnds(ctx, tunnel); err != nil {
+		// The deploy does not need the warning.
+		_, _ = fmt.Fprintln(b.log, "Could not check when the lease ends:", strings.ReplaceAll(err.Error(), "\n", "; "))
 	}
 	for artifact := range slices.Chunk(artifacts, 2) {
 		rsync := exec.CommandContext(ctx, "rsync", "-avz", "--chmod=+x", "-e", strings.Join(ssh, " "), artifact[0], boardLogin+":"+artifact[1])
@@ -137,7 +143,7 @@ func (b *board) deploy(ctx context.Context, artifacts []string) (int, error) {
 // ssh turns this process into an ssh to the board, so that the run's terminal,
 // signals and exit code are ssh's. It returns only when that fails.
 func (b *board) ssh(ctx context.Context, args ...string) error {
-	ssh, err := b.connect(ctx)
+	ssh, _, err := b.connect(ctx)
 	if err != nil {
 		return err
 	}
@@ -149,8 +155,9 @@ func (b *board) ssh(ctx context.Context, args ...string) error {
 }
 
 // connect returns the ssh command that reaches the board, once the board
-// answers it. A board that does not is powered on: a flash leaves it off.
-func (b *board) connect(ctx context.Context) ([]string, error) {
+// answers it, and the tunnel it goes through. A board that does not answer is
+// powered on: a flash leaves it off.
+func (b *board) connect(ctx context.Context) ([]string, tunnelMessage, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// Silent for a tunnel that is open, so a command's output is its own.
@@ -158,7 +165,7 @@ func (b *board) connect(ctx context.Context) ([]string, error) {
 	ctx, tunnel, err := b.tunnel(ctx)
 	slow.Stop()
 	if err != nil {
-		return nil, err
+		return nil, tunnelMessage{}, err
 	}
 	// Later runs use the connection that the first one opens. Its path names
 	// the port, so it does not outlive the tunnel.
@@ -166,7 +173,7 @@ func (b *board) connect(ctx context.Context) ([]string, error) {
 		"-o", "LogLevel=ERROR", "-o", "ConnectTimeout=3", "-o", "ServerAliveInterval=10",
 		"-o", "ControlMaster=auto", "-o", "ControlPath=/tmp/.ssh-mux-%r@%h:%p", "-o", "ControlPersist=600"}
 	if b.login(ctx, ssh) == nil {
-		return ssh, nil
+		return ssh, tunnel, nil
 	}
 	_, _ = fmt.Fprintln(b.log, "The board does not answer; powering it on...")
 	if err := b.powerOn(ctx); err != nil {
@@ -177,12 +184,12 @@ func (b *board) connect(ctx context.Context) ([]string, error) {
 		err := b.login(ctx, ssh)
 		switch {
 		case err == nil:
-			return ssh, nil
+			return ssh, tunnel, nil
 		case ctx.Err() != nil:
-			return nil, context.Cause(ctx)
+			return nil, tunnelMessage{}, context.Cause(ctx)
 		case time.Now().After(deadline):
 			// The tunnel may be what is wrong, so the next run gets a new one.
-			return nil, errors.Join(fmt.Errorf("timed out waiting for SSH to the board\n%w", err),
+			return nil, tunnelMessage{}, errors.Join(fmt.Errorf("timed out waiting for SSH to the board\n%w", err),
 				b.agent.call(ctx, http.MethodDelete, "/tunnel/"+strconv.Itoa(tunnel.ID), nil, nil))
 		}
 	}

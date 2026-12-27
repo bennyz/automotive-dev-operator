@@ -72,6 +72,13 @@ func (c *Client) BoardCommandWorkspace(ctx context.Context, name string, board b
 	return c.startWorkspaceAction(ctx, name, "board", board)
 }
 
+// ExtendWorkspaceLease starts moving the end of the workspace's Jumpstarter
+// lease later as a workspace run, which WorkspaceRunLogs follows. Supply an ID
+// to safely retry after a lost response.
+func (c *Client) ExtendWorkspaceLease(ctx context.Context, name string, extend buildcontract.WorkspaceLeaseExtendRequest) (*buildcontract.WorkspaceRun, error) {
+	return c.startWorkspaceAction(ctx, name, "lease/extend", extend)
+}
+
 // startWorkspaceAction posts payload to a workspace action that starts a run.
 func (c *Client) startWorkspaceAction(ctx context.Context, name, action string, payload any) (*buildcontract.WorkspaceRun, error) {
 	body, err := json.Marshal(payload)

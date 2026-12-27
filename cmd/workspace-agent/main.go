@@ -18,11 +18,12 @@ import (
 	"github.com/centos-automotive-suite/automotive-dev-operator/internal/workspaceagent"
 )
 
-const usage = `usage: workspace-agent start|serve|board [flags]
+const usage = `usage: workspace-agent start|serve|board|lease [flags]
 
   start  run the agent as a daemon and return at once
   serve  run the agent in the foreground
-  board  use the workspace's board, through the tunnel a running agent keeps`
+  board  use the workspace's board, through the tunnel a running agent keeps
+  lease  extend the Jumpstarter lease for the board`
 
 type config struct {
 	stateDir, workdir, exportDir, workspace, listen, filesListen, tokenFile, certFile, keyFile string
@@ -62,6 +63,8 @@ func main() {
 		err = serve(os.Args[2:])
 	case "board":
 		os.Exit(workspaceagent.Board(os.Args[2:]))
+	case "lease":
+		err = workspaceagent.Lease(os.Args[2:])
 	default:
 		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(2)

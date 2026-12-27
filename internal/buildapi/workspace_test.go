@@ -78,6 +78,7 @@ var _ = Describe("Workspace API", func() {
 			{"GET", "/v1/workspaces/my-app/runs/run/logs"},
 			{"POST", "/v1/workspaces/my-app/runs/run/cancel"},
 			{"POST", "/v1/workspaces/my-app/deploy"},
+			{"POST", "/v1/workspaces/my-app/lease/extend"},
 		}
 
 		It("should require authentication for all workspace endpoints", func() {

@@ -150,6 +150,15 @@ type WorkspaceBoardRequest struct {
 	Command string `json:"command"` // Shell command for the board's shell
 }
 
+// WorkspaceLeaseExtendRequest is the payload to move the end of a workspace's
+// Jumpstarter lease BySeconds later. The extend runs as a workspace run with
+// ID, so retrying a lost response with the same ID returns that run instead of
+// extending again.
+type WorkspaceLeaseExtendRequest struct {
+	ID        string `json:"id,omitempty"`
+	BySeconds int64  `json:"bySeconds"`
+}
+
 // WorkspaceShellSize sets the size of a workspace shell's terminal. On the
 // shell's websocket the client sends it as a text message and keystrokes as
 // binary messages; the shell's output arrives as binary messages, and its exit

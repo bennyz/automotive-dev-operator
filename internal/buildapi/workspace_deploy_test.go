@@ -121,7 +121,7 @@ func TestWorkspaceDeployAsksTheAgentToCopyTheArtifacts(t *testing.T) {
 		t.Fatalf("deploy: %+v, %v", run, err)
 	}
 	agent.wantCommands(t, []string{
-		"'/ado/workspace-agent' 'board' 'deploy' '--lease' 'lease-1' '--' '/workspace/src/my app' '/usr/local/bin/$(x)' '/b' '/it'\\''s'",
+		"'/ado/workspace-agent' 'board' 'deploy' '--lease' 'lease-1' '--workspace' 'dev' '--' '/workspace/src/my app' '/usr/local/bin/$(x)' '/b' '/it'\\''s'",
 	}, nil)
 	if agent.runs[0].Options.Exclusive != "deploy" {
 		t.Errorf("options = %+v, want one deploy at a time", agent.runs[0].Options)
