@@ -2,6 +2,7 @@ package workspaceagent
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -59,10 +60,16 @@ func brackets(args ...string) string { return "[" + strings.Join(args, "][") + "
 //     when it has none.
 //   - sshpass runs the script password.
 //   - rsync prints its arguments.
+//
+// A script that leaves a child behind, as leaveChild does, writes its PID to
+// left.pids.
 type fakeBoard struct {
 	t   *testing.T
 	dir string
 }
+
+// leaveChild starts a child that outlives the script and holds its output.
+const leaveChild = "sleep 60 & echo $! >> left.pids\n"
 
 func newFakeBoard(t *testing.T) fakeBoard {
 	t.Helper()
@@ -93,6 +100,11 @@ exec /bin/sh -c "$last"`)
 		for _, tunnel := range b.tunnels() {
 			_ = syscall.Kill(-tunnel.pid, syscall.SIGKILL)
 		}
+		for left := range strings.Lines(b.read("left.pids")) {
+			if pid, err := strconv.Atoi(strings.TrimSpace(left)); err == nil {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
 	})
 	return b
 }
@@ -122,6 +134,19 @@ func (b fakeBoard) read(name string) string {
 		b.t.Fatal(err)
 	}
 	return string(data)
+}
+
+// untilWritten calls try, with twice the wait each time, until a script that
+// it starts has written the file name. A loaded machine can take longer than a
+// short wait to start one.
+func (b fakeBoard) untilWritten(name string, wait time.Duration, try func(wait time.Duration)) {
+	b.t.Helper()
+	for ; b.read(name) == ""; wait *= 2 {
+		if wait > time.Minute {
+			b.t.Fatalf("no script wrote %s", name)
+		}
+		try(wait)
+	}
 }
 
 func (b fakeBoard) jmpCalls() []string {
@@ -208,13 +233,18 @@ func forTest(t *testing.T, command, stateDir string) string {
 	return strings.Replace(command, lease, buildcontract.ShellCommand("--state-dir", stateDir, "--lease"), 1)
 }
 
+// tunnelWait is what a run says first when the tunnel takes over a second to
+// open.
+const tunnelWait = "Waiting for the tunnel to the board...\n"
+
 // boardRun runs command, made for the workspace's agent, and returns the
-// finished run and its output.
+// finished run and its output, less tunnelWait: on a loaded machine the fake
+// tunnel can take that long too.
 func boardRun(t *testing.T, a *Agent, stateDir, id, command string) (Run, string) {
 	t.Helper()
 	create(t, a, id, forTest(t, command, stateDir), testOptions())
 	run := waitFinished(t, a, id)
-	return run, readAll(t, a, id)
+	return run, strings.TrimPrefix(readAll(t, a, id), tunnelWait)
 }
 
 func TestBoardDeployRsyncsEachArtifactThroughTheTunnel(t *testing.T) {
@@ -246,6 +276,51 @@ func TestBoardDeployStopsAtTheFirstRsyncThatFails(t *testing.T) {
 	}
 	if strings.Contains(output, "/b") || strings.Contains(output, "Deploy complete") {
 		t.Errorf("deploy went on after a failed rsync:\n%s", output)
+	}
+}
+
+func TestBoardDeployFailsWhenRsyncDoesNotStart(t *testing.T) {
+	newFakeBoard(t).write("rsync", "not a program")
+	a, stateDir := newBoardAgent(t)
+	run, output := boardRun(t, a, stateDir, "deploy-1", BoardDeploy("dev", "lease-1", []buildcontract.ArtifactMapping{{Src: "/a", Dest: "/a"}}))
+	if run.ExitCode == nil || *run.ExitCode != 1 || strings.Contains(output, "Deploy complete") {
+		t.Errorf("run = %+v, want exit code 1, output:\n%s", run, output)
+	}
+}
+
+func TestBoardDeployExitsWithWhyTheTunnelDidNotOpen(t *testing.T) {
+	newFakeBoard(t).script("jmp", "echo 'Error: lease lease-1 has already ended' >&2; exit 3")
+	a, stateDir := newBoardAgent(t)
+	run, output := boardRun(t, a, stateDir, "deploy-1", BoardDeploy("dev", "lease-1", []buildcontract.ArtifactMapping{{Src: "/a", Dest: "/a"}}))
+	want := "workspace-agent: the tunnel to the board exited with code 3\nError: lease lease-1 has already ended\n"
+	if run.ExitCode == nil || *run.ExitCode != 1 || output != want {
+		t.Errorf("run = %+v, output:\n%s\nwant exit code 1 and:\n%s", run, output, want)
+	}
+}
+
+// Opening the tunnel can take many seconds, so a run says that it waits. Once
+// the tunnel is open, a command's output is its own.
+func TestBoardRunSaysThatItWaitsForTheTunnel(t *testing.T) {
+	board := newFakeBoard(t)
+	board.script("jmp", `echo "$$ $$" >> jmp.tunnels
+while [ ! -e open ]; do sleep 0.1; done
+echo 127.0.0.1:41001
+exec sleep 60`)
+	a, stateDir := newBoardAgent(t)
+	command := forTest(t, BoardCommand("lease-1", "echo restarted"), stateDir)
+	create(t, a, "board-1", command, testOptions())
+	for deadline := time.Now().Add(time.Minute); readAll(t, a, "board-1") != tunnelWait; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("output = %q, want %q", readAll(t, a, "board-1"), tunnelWait)
+		}
+	}
+	board.write("open", "")
+	if run := waitFinished(t, a, "board-1"); run.Status != statusSucceeded {
+		t.Errorf("run = %+v\n%s", run, readAll(t, a, "board-1"))
+	}
+	create(t, a, "board-2", command, testOptions())
+	if run := waitFinished(t, a, "board-2"); run.Status != statusSucceeded || strings.Contains(readAll(t, a, "board-2"), tunnelWait) {
+		t.Errorf("run through the open tunnel = %+v\n%s", run, readAll(t, a, "board-2"))
 	}
 }
 
@@ -376,7 +451,7 @@ func TestBoardThatRefusesTheKeyIsGivenIt(t *testing.T) {
 	_, stateDir := newBoardAgent(t)
 	b, log := testBoard(t, stateDir)
 	ssh, _, err := b.connect(t.Context())
-	if err != nil || log.String() != "SSH key injected\n" {
+	if err != nil || strings.TrimPrefix(log.String(), tunnelWait) != "SSH key injected\n" {
 		t.Fatalf("connect: %v\n%s", err, log)
 	}
 	if got := fake.read("authorized_keys"); got != "ssh-ed25519 AAAA workspace\n" {
@@ -385,6 +460,18 @@ func TestBoardThatRefusesTheKeyIsGivenIt(t *testing.T) {
 	want := "-p password " + strings.Join(ssh, " ") + " root@127.0.0.1 mkdir -p ~/.ssh && cat >> ~/.ssh/authorized_keys\n"
 	if got := fake.read("sshpass.args"); got != want {
 		t.Errorf("sshpass %q, want %q", got, want)
+	}
+}
+
+// Only development images let the workspace in with the password.
+func TestBoardThatRefusesKeyAndPasswordSaysSo(t *testing.T) {
+	fake := newFakeBoard(t)
+	fake.script("login", "echo 'root@127.0.0.1: Permission denied (publickey).' >&2; exit 255")
+	_, stateDir := newBoardAgent(t)
+	b, _ := testBoard(t, stateDir)
+	b.wait = time.Second
+	if _, _, err := b.connect(t.Context()); err == nil || !strings.Contains(err.Error(), "the board refuses the workspace's key") {
+		t.Errorf("err = %v, want that the board refuses the key", err)
 	}
 }
 
@@ -434,6 +521,34 @@ case " $* " in *' -O stop '*) touch stopped; exit 0 ;; esac
 	}
 }
 
+// The power switch can hang, and what the tools start can outlive them and hold
+// their output, as the connection that old versions of ssh keep does. Neither
+// may hold up the run.
+func TestBoardDoesNotWaitForWhatItsToolsLeaveRunning(t *testing.T) {
+	for name, test := range map[string]struct{ login, power string }{
+		"kept connection":         {leaveChild, ""},
+		"child of the switch":     {"", leaveChild},
+		"power switch that hangs": {"", "exec sleep 60"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake := newFakeBoard(t)
+			// The board answers from the second check on.
+			fake.script("login", test.login+"[ -e checked ] || { touch checked; exit 255; }")
+			fake.script("power", test.power)
+			_, stateDir := newBoardAgent(t)
+			b, _ := testBoard(t, stateDir)
+			b.wait = 2 * time.Second
+			started := time.Now()
+			if _, _, err := b.connect(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if elapsed := time.Since(started); elapsed > 30*time.Second {
+				t.Errorf("connect took %v", elapsed)
+			}
+		})
+	}
+}
+
 // The lease can end while a run waits for the board. The run says so at once.
 func TestBoardWaitEndsWithItsTunnel(t *testing.T) {
 	fake := newFakeBoard(t)
@@ -468,8 +583,9 @@ func TestBoardRefusesArgumentsTheBuildAPIDoesNotSend(t *testing.T) {
 		{"deploy", "--lease", "lease-1", "--workspace", "dev", "/a"},
 		{"deploy", "--lease", "lease-1", "/a", "/a"},
 	} {
-		if code := Board(args); code != 1 {
-			t.Errorf("Board(%q) = %d, want 1", args, code)
+		// Any other error would come from going on without an agent.
+		if _, err := runBoard(args); !errors.Is(err, errBoardUsage) {
+			t.Errorf("runBoard(%q) = %v, want the usage", args, err)
 		}
 	}
 }

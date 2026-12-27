@@ -113,13 +113,20 @@ func TestLeaseExtendFailsWithWhatJmpSays(t *testing.T) {
 	}
 }
 
-// jmp can hang, for example when its token has expired.
+// jmp can hang, for example when its token has expired, and a child of its can
+// hold its output after it is killed.
 func TestLeaseQuestionsEndWhenJmpDoesNotAnswer(t *testing.T) {
-	newFakeBoard(t).script("lease", "echo 'Token expired' >&2; exec sleep 60")
+	board := newFakeBoard(t)
+	board.script("lease", "echo 'Token expired' >&2; "+leaveChild+"wait")
 	started := time.Now()
-	_, err := askJmp(t.Context(), 200*time.Millisecond, "get", "leases", "lease-1")
-	if err == nil || err.Error() != "no answer from jmp within 200ms\nToken expired" {
-		t.Errorf("err = %v", err)
+	var err error
+	var want string
+	board.untilWritten("left.pids", 200*time.Millisecond, func(wait time.Duration) {
+		_, err = askJmp(t.Context(), wait, "get", "leases", "lease-1")
+		want = fmt.Sprintf("no answer from jmp within %s\nToken expired", wait)
+	})
+	if err == nil || err.Error() != want {
+		t.Errorf("err = %v, want %q", err, want)
 	}
 	if elapsed := time.Since(started); elapsed > 30*time.Second {
 		t.Errorf("askJmp took %v", elapsed)
@@ -175,8 +182,8 @@ func TestBoardDeployWarnsWhenTheLeaseEndsSoon(t *testing.T) {
 	}{
 		{"soon", soon, true, 1},
 		{"still soon", soon, true, 2},
-		{"extended", fakeLease{lasts: 6 * time.Hour, begun: begun}, false, 3},
-		{"known to be far off", fakeLease{lasts: 6 * time.Hour, begun: begun}, false, 3},
+		{"extended", fakeLease{lasts: 2*time.Hour + 17*time.Minute, begun: begun}, false, 3},
+		{"known to end later", fakeLease{lasts: 2*time.Hour + 17*time.Minute, begun: begun}, false, 3},
 	} {
 		board.setLease(step.lease)
 		said := deployOnce(t, a, stateDir, fmt.Sprintf("deploy-%d", i))

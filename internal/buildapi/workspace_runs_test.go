@@ -324,6 +324,10 @@ func TestWorkspaceRunAuthorizationAndValidation(t *testing.T) {
 		{http.MethodGet, "/v1/workspaces/dev/runs/run", ""},
 		{http.MethodGet, "/v1/workspaces/dev/runs/run/logs?follow&offset=0", ""},
 		{http.MethodPost, "/v1/workspaces/dev/runs/run/cancel", ""},
+		{http.MethodPost, "/v1/workspaces/dev/deploy", `{"artifacts":[{"src":"/a","dest":"/a"}]}`},
+		{http.MethodPost, "/v1/workspaces/dev/board", `{"command":"true"}`},
+		{http.MethodGet, "/v1/workspaces/dev/board", ""},
+		{http.MethodPost, "/v1/workspaces/dev/lease/extend", `{"bySeconds":60}`},
 	}
 	for _, tc := range []struct {
 		name, owner string

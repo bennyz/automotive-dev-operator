@@ -4,13 +4,11 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"os"
-	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -107,17 +105,20 @@ func TestTunnelThatDoesNotOpenSaysWhy(t *testing.T) {
 		wait time.Duration
 		want string
 	}{
-		"exits": {"echo 'Error: lease lease-1 has already ended' >&2; exit 3", time.Minute, "the tunnel to the board exited with code 3\nError: lease lease-1 has already ended"},
-		"hangs": {"echo connecting >&2; echo \"$$ $$\" >> jmp.tunnels; exec sleep 60", 2 * time.Second, "timed out waiting for the tunnel to the board\nconnecting"},
+		"exits": {"echo 'Error: lease lease-1 has already ended' >&2; echo \"$$ $$\" >> jmp.tunnels; exit 3", time.Minute, "the tunnel to the board exited with code 3\nError: lease lease-1 has already ended"},
+		"hangs": {"echo connecting >&2; echo \"$$ $$\" >> jmp.tunnels; exec sleep 60", 200 * time.Millisecond, "timed out waiting for the tunnel to the board\nconnecting"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			board := newFakeBoard(t)
 			working := board.read("jmp")
 			board.script("jmp", test.jmp)
 			tunnel := newTestTunnel()
-			tunnel.wait = test.wait
 
-			_, err := tunnel.ensure(t.Context(), "lease-1")
+			var err error
+			board.untilWritten("jmp.tunnels", test.wait, func(wait time.Duration) {
+				tunnel.wait = wait
+				_, err = tunnel.ensure(t.Context(), "lease-1")
+			})
 			if err == nil || err.Error() != test.want {
 				t.Fatalf("err = %v, want %q", err, test.want)
 			}
@@ -186,23 +187,50 @@ func TestTunnelDropNamesTheTunnel(t *testing.T) {
 	}
 }
 
-// The tunnel outlives the runs that use it, so it must not keep the workspace
-// from pausing.
-func TestTunnelIsNotActivity(t *testing.T) {
+// What leaves jmp's process group can go on holding its output. The tunnel
+// must end all the same: whoever stops it waits for that, and other runs wait
+// for them.
+func TestTunnelEndsWhileAChildHoldsItsOutput(t *testing.T) {
 	board := newFakeBoard(t)
-	ensureTunnel(t, newTestTunnel(), "lease-1")
-	kept := board.keptTunnel()
-	a := newTestAgent(t)
-	a.procDir, a.ptsDir = t.TempDir(), t.TempDir()
-	for _, pid := range []int{kept.pid, kept.child} {
-		stat, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
-		if err != nil {
-			t.Fatal(err)
+	board.script("jmp", `setsid sh -c 'echo $$ >> left.pids; exec sleep 60' &
+while [ ! -e left.pids ]; do sleep 0.1; done
+echo "$$ $$" >> jmp.tunnels
+echo 127.0.0.1:41001
+exec sleep 60`)
+	tunnel := newTestTunnel()
+	open := ensureTunnel(t, tunnel, "lease-1")
+	started := time.Now()
+	tunnel.drop(open.id)
+	if elapsed := time.Since(started); elapsed > 30*time.Second {
+		t.Errorf("drop took %v", elapsed)
+	}
+}
+
+// jmp can say anything before and after the address, in pieces of any size.
+func TestTunnelReadsThePortAndTheLastOutput(t *testing.T) {
+	p := &tunnelProcess{port: make(chan string, 1)}
+	p.read(iotest.OneByteReader(strings.NewReader("WARNING: 127.0.0.1:1 is not it\n127.0.0.1:41001\n")))
+	select {
+	case port := <-p.port:
+		if port != "41001" {
+			t.Errorf("port = %q, want 41001", port)
 		}
-		writeStat(t, a.procDir, pid, string(stat))
+	default:
+		t.Error("no port")
 	}
-	activity, err := a.Activity()
-	if err != nil || activity != (ActivityResponse{}) {
-		t.Errorf("activity = %+v, %v, want none", activity, err)
+	last := strings.Repeat("retrying\n", 1000) + "Error: the lease has ended\n"
+	p.read(strings.NewReader(last))
+	if want := last[len(last)-tunnelOutputBytes:]; string(p.output) != want {
+		t.Errorf("output is %d bytes that end in %q, want the last %d", len(p.output), p.output[max(0, len(p.output)-40):], len(want))
 	}
+}
+
+// An agent that is killed leaves its socket behind.
+func TestListenTunnelReplacesTheSocketOfAnAgentThatDied(t *testing.T) {
+	_, stateDir := newBoardAgent(t)
+	listener, err := ListenTunnel(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = listener.Close()
 }

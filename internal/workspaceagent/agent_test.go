@@ -57,7 +57,8 @@ func create(t *testing.T, a *Agent, id, command string, options Options) Run {
 
 func waitFinished(t *testing.T, a *Agent, id string) Run {
 	t.Helper()
-	deadline := time.Now().Add(15 * time.Second)
+	// Every run syncs its record, which can take many seconds on a busy disk.
+	deadline := time.Now().Add(time.Minute)
 	for time.Now().Before(deadline) {
 		run, err := a.Get(id)
 		if err != nil {

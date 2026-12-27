@@ -26,13 +26,16 @@ func TestActivityCountsRunsTerminalsAndExecProcesses(t *testing.T) {
 	writeStat(t, a.procDir, self, strconv.Itoa(self)+" (workspace-agent) S 0 1 1 0")
 	writeStat(t, a.procDir, 40, "40 (sleep) S 1 1 1 0")
 	writeStat(t, a.procDir, 41, "41 (zombie shell) Z 0 41 41 0")
+	// The tunnel to the board outlives the runs that use it and leads a
+	// session, like a shell from pod exec, but it is the agent's child.
+	writeStat(t, a.procDir, 43, "43 (jmp) S "+strconv.Itoa(self)+" 43 43 0")
 
 	activity, err := a.Activity()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if activity.Active {
-		t.Errorf("activity = %+v, want idle: PID 1, the agent, children of PID 1 and zombies don't count", activity)
+		t.Errorf("activity = %+v, want idle: PID 1, the agent, their children and zombies don't count", activity)
 	}
 
 	writeStat(t, a.procDir, 42, "42 (bash (exec)) S 0 42 42 0")
