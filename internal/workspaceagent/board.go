@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -226,7 +227,7 @@ func (b *board) tunnel(ctx context.Context) (context.Context, tunnelMessage, err
 func (b *board) login(ctx context.Context, ssh []string) error {
 	check, cancel := context.WithTimeoutCause(ctx, b.check, fmt.Errorf("no answer within %s", b.check))
 	defer cancel()
-	err := try(check, nil, slices.Concat(ssh, []string{boardLogin, "true"}))
+	_, err := runTool(check, nil, slices.Concat(ssh, []string{boardLogin, "true"}))
 	switch {
 	case err == nil:
 		return nil
@@ -246,7 +247,7 @@ func (b *board) injectKey(ctx context.Context, ssh []string) error {
 		return err
 	}
 	defer func() { _ = key.Close() }()
-	if err := try(ctx, key, slices.Concat([]string{"sshpass", "-p", "password"}, ssh,
+	if _, err := runTool(ctx, key, slices.Concat([]string{"sshpass", "-p", "password"}, ssh,
 		[]string{boardLogin, "mkdir -p ~/.ssh && cat >> ~/.ssh/authorized_keys"})); err != nil {
 		return fmt.Errorf("the board refuses the workspace's key, and adding it with the password of development images failed: %w", err)
 	}
@@ -254,40 +255,56 @@ func (b *board) injectKey(ctx context.Context, ssh []string) error {
 	return nil
 }
 
-// try runs argv, an ssh, and returns what it said if it fails.
-func try(ctx context.Context, stdin io.Reader, argv []string) error {
-	// Old versions of ssh leave stderr open in the connection they keep, and
-	// os/exec would wait for its end. Read it only after a failure, which
-	// keeps no connection.
-	said, stderr, err := os.Pipe()
+// runTool runs argv and returns what it had printed to stdout when it exited.
+// If argv fails, the error says why, and then what argv printed.
+func runTool(ctx context.Context, stdin io.Reader, argv []string) ([]byte, error) {
+	stdout, err := outputFile()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer func() { _ = said.Close() }()
+	defer func() { _ = stdout.Close() }()
+	stderr, err := outputFile()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = stderr.Close() }()
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.Stdin, cmd.Stderr = stdin, stderr
-	err = cmd.Run()
-	_ = stderr.Close()
-	if err == nil {
-		return nil
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			err = context.Cause(ctx)
+		}
+		output, _ := io.ReadAll(io.MultiReader(fromStart(stdout), fromStart(stderr)))
+		return nil, withOutput(err.Error(), output)
 	}
-	if ctx.Err() != nil {
-		err = context.Cause(ctx)
-	}
-	_ = said.SetReadDeadline(time.Now().Add(time.Second))
-	output, _ := io.ReadAll(said)
-	return withOutput(err.Error(), output)
+	return io.ReadAll(fromStart(stdout))
 }
 
-func (b *board) powerOn(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, b.wait)
-	defer cancel()
-	power := exec.CommandContext(ctx, "jmp", "shell", "--lease", b.lease, "--", "j", "power", "on")
-	// A child of jmp's can outlive it and hold the output.
-	power.WaitDelay = time.Second
-	output, err := power.CombinedOutput()
+// outputFile returns a file for what a tool prints. A child that the tool
+// leaves behind can hold its output and add to it, as the connection that old
+// versions of ssh keep does. os/exec would wait for that child to let go of a
+// pipe, while a file has all that the tool printed once the tool exits.
+func outputFile() (*os.File, error) {
+	file, err := os.CreateTemp("", "workspace-agent-")
 	if err != nil {
-		return withOutput(err.Error(), output)
+		return nil, err
 	}
-	return nil
+	// Nobody needs its name, and a run that is killed leaves nothing behind.
+	return file, os.Remove(file.Name())
+}
+
+// fromStart reads file without moving the offset, at which such a child may
+// still write.
+func fromStart(file *os.File) io.Reader { return io.NewSectionReader(file, 0, math.MaxInt64) }
+
+func (b *board) powerOn(ctx context.Context) error {
+	_, err := runJmp(ctx, b.wait, "shell", "--lease", b.lease, "--", "j", "power", "on")
+	return err
+}
+
+// runJmp is runTool for jmp, which can hang: it gets no longer than wait.
+func runJmp(ctx context.Context, wait time.Duration, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeoutCause(ctx, wait, fmt.Errorf("no answer from jmp within %s", wait))
+	defer cancel()
+	return runTool(ctx, nil, slices.Concat([]string{"jmp"}, args))
 }

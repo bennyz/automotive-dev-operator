@@ -68,8 +68,13 @@ type fakeBoard struct {
 	dir string
 }
 
-// leaveChild starts a child that outlives the script and holds its output.
-const leaveChild = "sleep 60 & echo $! >> left.pids\n"
+const (
+	// leaveChild starts a child that outlives the script and holds its output.
+	leaveChild = "sleep 60 & echo $! >> left.pids\n"
+	// lateChild starts one that also writes to that output, soon after the
+	// script's process is gone.
+	lateChild = "(while [ -e /proc/$$ ]; do sleep 0.05; done; sleep 0.3; echo late) & echo $! >> left.pids\n"
+)
 
 func newFakeBoard(t *testing.T) fakeBoard {
 	t.Helper()
@@ -507,7 +512,7 @@ func TestBoardThatNeverAnswersCostsItsTunnel(t *testing.T) {
 func TestBoardChecksDoNotWaitForADeadConnection(t *testing.T) {
 	fake := newFakeBoard(t)
 	fake.script("ssh", `for last; do :; done
-case " $* " in *' -O stop '*) touch stopped; exit 0 ;; esac
+case " $* " in *' -O stop '*) `+leaveChild+`touch stopped; exit 0 ;; esac
 [ -e stopped ] || exec sleep 60`)
 	_, stateDir := newBoardAgent(t)
 	b, _ := testBoard(t, stateDir)
@@ -523,21 +528,35 @@ case " $* " in *' -O stop '*) touch stopped; exit 0 ;; esac
 
 // The power switch can hang, and what the tools start can outlive them and hold
 // their output, as the connection that old versions of ssh keep does. Neither
-// may hold up the run.
+// may hold up the run, or change what it says of a tool that has exited.
 func TestBoardDoesNotWaitForWhatItsToolsLeaveRunning(t *testing.T) {
-	for name, test := range map[string]struct{ login, power string }{
-		"kept connection":         {leaveChild, ""},
-		"child of the switch":     {"", leaveChild},
-		"power switch that hangs": {"", "exec sleep 60"},
+	const (
+		// The board answers from the second check on.
+		secondCheck = "[ -e checked ] || { touch checked; exit 255; }"
+		poweringOn  = "The board does not answer; powering it on...\n"
+	)
+	for name, test := range map[string]struct {
+		login, password, power string
+		wait                   time.Duration
+		want                   string
+	}{
+		"kept connection": {login: leaveChild + secondCheck, wait: time.Minute, want: poweringOn},
+		"kept connection that added the key": {login: "[ -e added ] || { echo 'Permission denied' >&2; exit 255; }",
+			password: leaveChild + "touch added", wait: time.Minute, want: "SSH key injected\n"},
+		"child of the switch": {login: secondCheck, power: leaveChild, wait: time.Minute, want: poweringOn},
+		"child of a switch that fails": {login: secondCheck, power: leaveChild + "echo 'no power' >&2; exit 2", wait: time.Minute,
+			want: poweringOn + "Could not power the board on: exit status 2\nno power\n"},
+		"power switch that hangs": {login: secondCheck, power: "exec sleep 60", wait: 2 * time.Second,
+			want: poweringOn + "Could not power the board on: no answer from jmp within 2s\n"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			fake := newFakeBoard(t)
-			// The board answers from the second check on.
-			fake.script("login", test.login+"[ -e checked ] || { touch checked; exit 255; }")
+			fake.script("login", test.login)
+			fake.script("password", test.password)
 			fake.script("power", test.power)
 			_, stateDir := newBoardAgent(t)
-			b, _ := testBoard(t, stateDir)
-			b.wait = 2 * time.Second
+			b, log := testBoard(t, stateDir)
+			b.wait = test.wait
 			started := time.Now()
 			if _, _, err := b.connect(t.Context()); err != nil {
 				t.Fatal(err)
@@ -545,7 +564,24 @@ func TestBoardDoesNotWaitForWhatItsToolsLeaveRunning(t *testing.T) {
 			if elapsed := time.Since(started); elapsed > 30*time.Second {
 				t.Errorf("connect took %v", elapsed)
 			}
+			if said := strings.TrimPrefix(log.String(), tunnelWait); said != test.want {
+				t.Errorf("the run says:\n%s\nwant:\n%s", said, test.want)
+			}
 		})
+	}
+}
+
+// What rsync leaves running holds the output of the run itself.
+func TestBoardDeployDoesNotWaitForWhatRsyncLeavesRunning(t *testing.T) {
+	newFakeBoard(t).script("rsync", leaveChild)
+	a, stateDir := newBoardAgent(t)
+	started := time.Now()
+	run, output := boardRun(t, a, stateDir, "deploy-1", BoardDeploy("dev", "lease-1", []buildcontract.ArtifactMapping{{Src: "/a", Dest: "/a"}}))
+	if run.Status != statusSucceeded || !strings.HasSuffix(output, "Deploy complete: 1 artifact(s)\n") {
+		t.Errorf("run = %+v, output:\n%s", run, output)
+	}
+	if elapsed := time.Since(started); elapsed > 30*time.Second {
+		t.Errorf("the deploy took %v", elapsed)
 	}
 }
 

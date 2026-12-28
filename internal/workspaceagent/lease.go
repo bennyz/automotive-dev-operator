@@ -1,14 +1,12 @@
 package workspaceagent
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"net/http"
-	"os/exec"
 	"strconv"
 	"time"
 
@@ -93,18 +91,9 @@ func (l leaseTerm) end() string {
 
 // askJmp runs a jmp command that prints a lease, and returns that lease.
 func askJmp(ctx context.Context, wait time.Duration, command ...string) (leaseTerm, error) {
-	ctx, cancel := context.WithTimeoutCause(ctx, wait, fmt.Errorf("no answer from jmp within %s", wait))
-	defer cancel()
-	jmp := exec.CommandContext(ctx, "jmp", append(command, "-o", "json")...)
-	var said bytes.Buffer
-	jmp.Stderr = &said
-	jmp.WaitDelay = time.Second
-	answer, err := jmp.Output()
+	answer, err := runJmp(ctx, wait, append(command, "-o", "json")...)
 	if err != nil {
-		if ctx.Err() != nil {
-			err = context.Cause(ctx)
-		}
-		return leaseTerm{}, withOutput(err.Error(), said.Bytes())
+		return leaseTerm{}, err
 	}
 	current, err := parseLease(answer)
 	if err != nil {

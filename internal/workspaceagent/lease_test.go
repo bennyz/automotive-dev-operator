@@ -95,13 +95,32 @@ func TestLeaseExtendSaysWhenTheLeaseNowEnds(t *testing.T) {
 	}
 }
 
+// What jmp started can outlive it. The answer is what jmp had printed when it
+// exited: an extend that worked and fails here would be made twice.
+func TestLeaseExtendTakesTheAnswerOfAJmpThatExited(t *testing.T) {
+	for name, child := range map[string]string{
+		"child holds its output":     leaveChild,
+		"child writes to its output": lateChild,
+	} {
+		t.Run(name, func(t *testing.T) {
+			board := newFakeBoard(t)
+			board.script("lease", child+"cat lease.json")
+			run, output := extendRun(t)
+			if run.Status != statusSucceeded || !strings.HasPrefix(output, "Lease lease-1 now ends at ") || strings.Count(output, "\n") != 1 {
+				t.Errorf("run = %+v, output:\n%s", run, output)
+			}
+		})
+	}
+}
+
 // Jumpstarter refuses to change a lease that has ended or does not exist.
 func TestLeaseExtendFailsWithWhatJmpSays(t *testing.T) {
 	for name, test := range map[string]struct{ jmp, want string }{
-		"ended":         {"echo 'Error: cannot modify time fields: lease has already ended' >&2; exit 1", "exit status 1\nError: cannot modify time fields: lease has already ended\n"},
-		"not JSON":      {"echo extended", "unexpected answer from jmp: "},
-		"not a lease":   {"echo '{}'", "unexpected answer from jmp: "},
-		"no such times": {`echo '{"duration": 60, "effective_begin_time": "soon"}'`, "unexpected answer from jmp: "},
+		"ended":          {"echo 'Error: cannot modify time fields: lease has already ended' >&2; exit 1", "exit status 1\nError: cannot modify time fields: lease has already ended\n"},
+		"leaves a child": {leaveChild + "echo 'Error: lease has already ended' >&2; exit 1", "exit status 1\nError: lease has already ended\n"},
+		"not JSON":       {"echo extended", "unexpected answer from jmp: "},
+		"not a lease":    {"echo '{}'", "unexpected answer from jmp: "},
+		"no such times":  {`echo '{"duration": 60, "effective_begin_time": "soon"}'`, "unexpected answer from jmp: "},
 	} {
 		t.Run(name, func(t *testing.T) {
 			newFakeBoard(t).script("lease", test.jmp)
